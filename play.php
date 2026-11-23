@@ -32,11 +32,17 @@ $playKeyMap = [
     'questionWord' => 'play_question_word',
     'reconnecting' => 'play_reconnecting',
     'netError'     => 'play_net_error',
+    'nameTaken'    => 'play_name_taken',
+    'kicked'       => 'play_kicked',
+    'rateLimited'  => 'play_rate_limited',
 ];
 // Repli si une clé manque dans le catalogue d'une langue (t() renvoie alors la clé brute).
 $playFallback = [
     'play_reconnecting' => 'Connexion perdue — reconnexion…',
     'play_net_error'    => 'Connexion impossible, réessaie',
+    'play_name_taken'   => 'Pseudo déjà pris : choisis-en un autre, ou demande à l\'animateur de libérer ton pseudo',
+    'play_kicked'       => 'Tu as été retiré de la partie par l\'hôte',
+    'play_rate_limited' => 'Trop de tentatives depuis ce réseau, réessaie dans quelques minutes',
 ];
 
 $play_languages = [];
@@ -229,7 +235,8 @@ i18n_use('fr');
     var DEFAULT_LANG = T.fr ? "fr" : Object.keys(T)[0];
 
     var lang = DEFAULT_LANG, t = T[DEFAULT_LANG];
-    var pin = "", pid = "", myName = "";
+    // token : secret remis par game.php au join, prouve que ce téléphone EST ce joueur.
+    var pin = "", pid = "", token = "", myName = "";
     var pollTimer = null, lastStatus = "", lastQNumber = -1, answeredThisQ = false;
     // Langue utilisee pour le DERNIER rendu des boutons de reponse (independante de
     // lastQNumber : un changement de drapeau sur la MEME question doit re-rendre les
@@ -272,10 +279,12 @@ i18n_use('fr');
             cache: "no-store",
             body: body
         }).then(function (r) {
-            if (!r.ok) throw new Error("http " + r.status);
+            // 429 = limite de débit : réponse JSON normale ({error:"rate_limited"}), pas une coupure.
+            if (!r.ok && r.status !== 429) throw new Error("http " + r.status);
             return r.json();
         }).then(function (res) {
             if (!res || typeof res !== "object") throw new Error("bad json");
+            if (res.error === "rate_limited") rlHit(); else rlDelay = 0;
             return res;
         });
         return new Promise(function (resolve, reject) {
@@ -297,10 +306,31 @@ i18n_use('fr');
         }
     }
 
+    // --- Limite de débit (429) : attente exponentielle 5 s -> 60 s au lieu de 1,5 s ---
+    // Sinon chaque requête refusée relançait le compteur de l'IP (toute la classe bloquée).
+    // Après RL_GIVE_UP ms de refus continus, on arrête (message ; un rechargement reprend).
+    var rlDelay = 0, rlUntil = 0, rlSince = 0, rlStopped = false, RL_GIVE_UP = 300000;
+    function rlHit() {
+        var now = Date.now();
+        if (!rlDelay) rlSince = now;
+        rlDelay = rlDelay ? Math.min(rlDelay * 2, 60000) : 5000;
+        rlUntil = now + rlDelay;
+        $("net-text").textContent = t.rateLimited;
+        $("net-banner").classList.remove("hidden");
+        if (pid && now - rlSince > RL_GIVE_UP) {
+            rlStopped = true;
+            stopPolling(); // session conservée : un rechargement de la page reprend la partie
+            $("wait-title").textContent = t.rateLimited;
+            $("wait-sub").textContent = ""; $("wait-result").textContent = ""; $("wait-score").textContent = "";
+            show("screen-wait");
+        }
+    }
+    function rlWait() { return rlStopped || Date.now() < rlUntil; }
+
     // --- Mémorisation de la session (reconnexion après refresh / sortie accidentelle) ---
     var SKEY = "lgbt_kahoot_session";
     function saveSession() {
-        try { localStorage.setItem(SKEY, JSON.stringify({ pin: pin, pid: pid, name: myName })); } catch (e) {}
+        try { localStorage.setItem(SKEY, JSON.stringify({ pin: pin, pid: pid, token: token, name: myName })); } catch (e) {}
     }
     function loadSession() {
         try { return JSON.parse(localStorage.getItem(SKEY) || "null"); } catch (e) { return null; }
@@ -313,7 +343,7 @@ i18n_use('fr');
         if (!/^\d{6}$/.test(v)) { $("pin-err").textContent = "PIN = 6 chiffres"; return; }
         // Vérifie que la partie existe.
         api({ action: "state", pin: v, lang: lang }).then(function (res) {
-            if (!res.ok) { $("pin-err").textContent = res.error === "not_found" ? t.badPin : t.netError; return; }
+            if (!res.ok) { $("pin-err").textContent = res.error === "not_found" ? t.badPin : (res.error === "rate_limited" ? t.rateLimited : t.netError); return; }
             if (res.status === "ended" || res.status === "cancelled") { $("pin-err").textContent = t.ended; return; }
             $("pin-err").textContent = "";
             pin = v; applyLang(res.lang);
@@ -327,20 +357,31 @@ i18n_use('fr');
     $("name-go").addEventListener("click", function () {
         var nm = $("name-input").value.trim();
         if (!nm) { $("name-err").textContent = t.emptyName; return; }
-        api({ action: "join", pin: pin, name: nm }).then(function (res) {
+        // Jeton mémorisé pour CETTE partie : permet de reprendre son propre pseudo.
+        var tok = (saved && String(saved.pin) === String(pin) && saved.token) ? saved.token : "";
+        api({ action: "join", pin: pin, name: nm, token: tok }).then(function (res) {
             if (!res.ok) {
-                $("name-err").textContent = res.error === "ended" ? t.ended
-                    : (res.error === "not_found" ? t.badPin : (res.error === "no_name" ? t.emptyName : t.netError));
+                $("name-err").textContent = joinErrorText(res.error);
                 return;
             }
             $("name-err").textContent = "";
-            pid = res.pid; myName = res.name;
+            pid = res.pid; token = res.token || ""; myName = res.name;
             saveSession(); // pour pouvoir revenir au même joueur après un refresh
             $("lobby-name").textContent = myName;
             show("screen-lobby");
             startPolling();
         }, function () { $("name-err").textContent = t.netError; });
     });
+
+    function joinErrorText(err) {
+        if (err === "ended") return t.ended;
+        if (err === "not_found") return t.badPin;
+        if (err === "no_name") return t.emptyName;
+        if (err === "name_taken") return t.nameTaken;
+        if (err === "kicked") return t.kicked;
+        if (err === "rate_limited") return t.rateLimited;
+        return t.netError;
+    }
 
     // --- Rendu de la question ---
     function renderQuestion(q) {
@@ -371,7 +412,7 @@ i18n_use('fr');
         if (answeredThisQ) return;
         answeredThisQ = true;
         showWaitAnswered(null);
-        api({ action: "answer", pin: pin, pid: pid, choice: choice, lang: lang }).then(function (res) {
+        api({ action: "answer", pin: pin, pid: pid, token: token, choice: choice, lang: lang }).then(function (res) {
             netOk();
             if (res.ok && res.me) { $("wait-score").textContent = res.me.score + " " + t.score; }
             // Refus réessayable (busy, joueur à re-lier…) : le prochain polling réaffiche
@@ -394,10 +435,10 @@ i18n_use('fr');
     }
     function stopPolling() { if (pollTimer) { clearInterval(pollTimer); pollTimer = null; } }
     function poll() {
-        if (polling || !pin || !pid) return; // une seule requête en vol (réseau lent)
+        if (polling || !pin || !pid || rlWait()) return; // une seule requête en vol ; attente 429
         polling = true;
-        api({ action: "state", pin: pin, pid: pid, lang: lang }).then(function (res) {
-            polling = false; netOk();
+        api({ action: "state", pin: pin, pid: pid, token: token, lang: lang }).then(function (res) {
+            polling = false; if (res.error !== "rate_limited") netOk();
             if (pid) handleState(res); // pid vidé entre-temps (retour à l'écran pseudo) : on ignore
         }, function () {
             // Coupure (chez le joueur OU chez l'hôte/serveur) : on garde tout et on réessaie.
@@ -410,30 +451,37 @@ i18n_use('fr');
 
     // Le joueur n'existe plus sous ce pid (partie recréée…) : on se re-lie par pseudo.
     function rejoinByName() {
-        if (rejoining) return;
+        if (rejoining || rlWait()) return;
         // Pseudo inconnu (session mémorisée incomplète) : impossible de se re-lier tout seul
         // → retour à l'écran pseudo au lieu de boucler silencieusement.
         if (!myName) { askNameAgain(); return; }
         rejoining = true;
-        api({ action: "join", pin: pin, name: myName }).then(function (res) {
+        api({ action: "join", pin: pin, name: myName, token: token }).then(function (res) {
             rejoining = false;
-            if (res.ok) { pid = res.pid; myName = res.name; saveSession(); return; }
-            // ended / not_found : le polling affichera l'écran adéquat ; busy : on réessaiera.
-            if (res.error !== "busy" && res.error !== "ended" && res.error !== "not_found") askNameAgain();
+            if (res.ok) { pid = res.pid; token = res.token || ""; myName = res.name; saveSession(); return; }
+            // Exclu par l'hôte : écran final « retiré de la partie », session oubliée.
+            if (res.error === "kicked") { showStopped(t.kicked); return; }
+            // ended / not_found : le polling affichera l'écran adéquat ; busy / limite : on réessaiera.
+            if (res.error !== "busy" && res.error !== "ended" && res.error !== "not_found" && res.error !== "rate_limited") {
+                askNameAgain();
+                $("name-err").textContent = joinErrorText(res.error);
+            }
         }, function () { rejoining = false; netFail(); });
     }
     function askNameAgain() {
         stopPolling();
-        pid = ""; clearSession();
+        pid = ""; token = ""; clearSession();
         if (myName) $("name-input").value = myName;
         show("screen-name"); $("name-input").focus();
     }
 
-    function showCancelled() {
+    function showCancelled() { showStopped(t.cancelled); }
+    function showStopped(title) {
         stopPolling();
         clearSession();
+        pid = ""; token = "";
         netOk();
-        $("wait-title").textContent = t.cancelled;
+        $("wait-title").textContent = title;
         $("wait-sub").textContent = "";
         $("wait-result").textContent = "✕";
         $("wait-result").style.color = "#e21b3c";
@@ -496,10 +544,8 @@ i18n_use('fr');
         if (res.status === "ended") {
             stopPolling();
             clearSession();
-            var rank = 1;
-            for (var i = 0; i < res.players.length; i++) {
-                if (res.players[i].pid === pid) { rank = i + 1; break; }
-            }
+            // Rang calculé par le serveur (les pids des autres joueurs ne sont plus publics).
+            var rank = (res.me && res.me.rank) ? res.me.rank : 1;
             $("end-rank").textContent = rank === 1 ? t.first : (rank + t.rank);
             $("end-score").textContent = me.score + " " + t.score;
             show("screen-end");
@@ -550,17 +596,21 @@ i18n_use('fr');
     // Reprise d'une session mémorisée. Erreur réseau / serveur momentanément indisponible :
     // on GARDE la session et on réessaie (avant : la session était effacée => joueur perdu).
     function resumeSaved() {
-        api({ action: "state", pin: saved.pin, pid: saved.pid, lang: lang }).then(function (res) {
+        api({ action: "state", pin: saved.pin, pid: saved.pid, token: saved.token || "", lang: lang }).then(function (res) {
             if (res.ok && res.status !== "ended" && res.status !== "cancelled") {
                 netOk();
                 // Joueur replacé dans la partie ; si son pid est inconnu, handleState se
                 // re-lie automatiquement par pseudo (même score).
-                pin = String(saved.pin); pid = saved.pid || ""; myName = (res.me && res.me.name) || saved.name || "";
+                pin = String(saved.pin); pid = saved.pid || ""; token = saved.token || ""; myName = (res.me && res.me.name) || saved.name || "";
                 applyLang(res.lang);
                 if (!pid) { askNameAgain(); return; } // session mémorisée incomplète
                 $("lobby-name").textContent = myName;
                 show("screen-lobby"); // placeholder le temps du 1er polling
                 startPolling(); // handleState affichera le bon écran (lobby / question / reveal)
+            } else if (!res.ok && res.error === "rate_limited") {
+                // 429 : attente croissante (rlHit) ; abandon avec message après quelques minutes.
+                if (Date.now() - rlSince > RL_GIVE_UP) { $("pin-err").textContent = t.rateLimited; show("screen-pin"); return; }
+                setTimeout(resumeSaved, rlDelay);
             } else if (!res.ok && res.error !== "not_found") {
                 netFail(); setTimeout(resumeSaved, 2000); // passager (busy…)
             } else {

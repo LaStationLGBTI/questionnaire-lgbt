@@ -30,7 +30,20 @@ if (session_status() !== PHP_SESSION_ACTIVE) {
     // Même durée de vie que index.php / game.php : le GC par défaut (1440 s) déclenché depuis
     // ce point d'entrée AJAX supprimait des sessions de questionnaire / d'hôte inactives.
     ini_set('session.gc_maxlifetime', 31536000);
+    app_session_cookie_params('Lax'); // HttpOnly, SameSite=Lax, Secure en HTTPS, mode strict
     session_start();
+}
+
+/**
+ * Ménage best-effort (1 requête sur 100) des fichiers compteurs : supprime ceux qui n'ont
+ * pas été modifiés depuis $maxAge secondes (deux fenêtres : plus aucun effet possible).
+ */
+function access_gc_dir($dir, $maxAge) {
+    if (mt_rand(1, 100) !== 1 || !is_dir($dir)) return;
+    $limit = time() - $maxAge;
+    foreach ((array) glob($dir . DIRECTORY_SEPARATOR . '*.json') as $f) {
+        if (@filemtime($f) < $limit) { @unlink($f); }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -221,6 +234,7 @@ const ACCESS_LOCK_SECONDS   = 900;  // durée du blocage une fois le seuil attei
 function access_throttle_file() {
     $dir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'lgbt_access_throttle';
     if (!is_dir($dir)) { @mkdir($dir, 0700, true); }
+    access_gc_dir($dir, 2 * max(ACCESS_WINDOW_SECONDS, ACCESS_LOCK_SECONDS));
     $ip = client_ip();
     return $dir . DIRECTORY_SEPARATOR . sha1($ip) . '.json';
 }
@@ -265,6 +279,80 @@ function access_throttle_clear() {
 }
 
 // ---------------------------------------------------------------------------
+//  Limites anti-abus (questionnaire) : enregistrements en base et e-mails de résultats
+// ---------------------------------------------------------------------------
+// Un détenteur de clé pouvait boucler ?level= -> start -> réponses -> consentement pour
+// ajouter des lignes sans fin et envoyer des e-mails à n'importe quelle adresse.
+// Fenêtre glissante d'une heure, comptée par fichier (même principe que l'anti-force-brute).
+// Les seuils par IP restent larges : une classe entière partage souvent une seule IP publique.
+
+const RATE_WINDOW_SECONDS             = 3600; // fenêtre glissante (1 h)
+const RATE_COMPLETIONS_PER_IP_HOUR    = 300;  // questionnaires enregistrés par IP et par heure
+const RATE_COMPLETIONS_PER_SESSION_HOUR = 10; // questionnaires enregistrés par session et par heure
+const RATE_MAILS_PER_IP_HOUR          = 100;  // e-mails de résultats par IP et par heure
+
+/** Clé "IP" des limites (IPv6 regroupée par /64 si client_ip.php le permet). */
+function access_rate_ip_key() {
+    $ip = client_ip();
+    return function_exists('client_ip_bucket') ? client_ip_bucket($ip) : $ip;
+}
+
+/**
+ * Consomme une unité du compteur ($bucket, $id) si la limite $max n'est pas atteinte dans la
+ * fenêtre : renvoie true (autorisé, compté) ou false (limite atteinte, rien n'est compté).
+ * Lecture + écriture sous verrou exclusif (flock). Si le fichier est inutilisable (droits,
+ * disque plein), on laisse passer : ces limites ne doivent jamais bloquer un usage normal.
+ */
+function access_rate_file($bucket, $id) {
+    $dir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'lgbt_rate_limit';
+    if (!is_dir($dir)) { @mkdir($dir, 0700, true); }
+    access_gc_dir($dir, 2 * RATE_WINDOW_SECONDS);
+    return $dir . DIRECTORY_SEPARATOR . preg_replace('/[^a-z_]/', '', $bucket) . '_' . sha1((string) $id) . '.json';
+}
+
+function access_rate_take($bucket, $id, $max, $window = RATE_WINDOW_SECONDS) {
+    $fh = @fopen(access_rate_file($bucket, $id), 'c+');
+    if (!$fh) return true;
+    if (!flock($fh, LOCK_EX)) { fclose($fh); return true; }
+    $raw = stream_get_contents($fh);
+    $hits = $raw ? json_decode($raw, true) : null;
+    if (!is_array($hits)) $hits = [];
+    $now = time();
+    $hits = array_values(array_filter($hits, function ($t) use ($now, $window) {
+        return is_int($t) && ($now - $t) < $window;
+    }));
+    $ok = count($hits) < $max;
+    if ($ok) {
+        $hits[] = $now;
+        ftruncate($fh, 0);
+        rewind($fh);
+        fwrite($fh, json_encode($hits));
+        fflush($fh);
+    }
+    flock($fh, LOCK_UN);
+    fclose($fh);
+    return $ok;
+}
+
+/** Rend la dernière unité prise par access_rate_take() (action finalement refusée ailleurs). */
+function access_rate_refund($bucket, $id) {
+    $fh = @fopen(access_rate_file($bucket, $id), 'c+');
+    if (!$fh) return;
+    if (flock($fh, LOCK_EX)) {
+        $hits = json_decode((string) stream_get_contents($fh), true);
+        if (is_array($hits) && count($hits) > 0) {
+            array_pop($hits);
+            ftruncate($fh, 0);
+            rewind($fh);
+            fwrite($fh, json_encode(array_values($hits)));
+            fflush($fh);
+        }
+        flock($fh, LOCK_UN);
+    }
+    fclose($fh);
+}
+
+// ---------------------------------------------------------------------------
 //  État de session
 // ---------------------------------------------------------------------------
 
@@ -280,7 +368,7 @@ function access_remember_cookie_set($key) {
     setcookie(ACCESS_REMEMBER_COOKIE, access_normalize_key($key), [
         'expires'  => time() + ACCESS_REMEMBER_DAYS * 86400,
         'path'     => '/',
-        'secure'   => !empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off',
+        'secure'   => request_is_https(), // HTTPS direct ou derrière notre proxy
         'httponly' => true,
         'samesite' => 'Lax',
     ]);
@@ -290,7 +378,7 @@ function access_remember_cookie_clear() {
     setcookie(ACCESS_REMEMBER_COOKIE, '', [
         'expires'  => time() - 3600,
         'path'     => '/',
-        'secure'   => !empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off',
+        'secure'   => request_is_https(), // HTTPS direct ou derrière notre proxy
         'httponly' => true,
         'samesite' => 'Lax',
     ]);

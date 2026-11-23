@@ -83,6 +83,8 @@ return [
     'score_summary' => 'Vous avez répondu correctement à {correct} questions sur  {total}',
     'email_greeting' => '<p>Merci pour votre participation. Voici vos résultats :</p>',
     'email_subject' => 'Vos résultats - La Station LGBTQIA+',
+    'rate_limited_store' => 'Trop de questionnaires ont été envoyés depuis cette connexion au cours de la dernière heure : tes réponses n’ont pas été enregistrées et aucun e-mail n’a été envoyé. Tes résultats restent affichés sur cette page.',
+    'rate_limited_mail' => 'Trop d’e-mails de résultats ont été envoyés depuis cette connexion au cours de la dernière heure : aucun e-mail n’a été envoyé. Tes résultats restent affichés sur cette page.',
 
     // --- Step 2: index.php game-host ($kh) strings ---
     'game_mode_title' => 'Mode Jeu',
@@ -100,6 +102,8 @@ return [
     'game_error' => 'Erreur de partie. Réessayez.',
     'pts' => 'pts',
     'cancel_game_confirm' => 'Annuler la partie ? Les joueurs seront déconnectés.',
+    'kick_player_confirm' => 'Retirer ce joueur de la partie ?',
+    'kick_player_title' => 'Retirer ce joueur',
     'no_players' => 'Aucun joueur.',
 
     // --- Step 2: access.php local $texts (access_texts) ---
@@ -150,6 +154,9 @@ return [
     'play_question_word' => 'Question',
     'play_reconnecting' => 'Connexion perdue — reconnexion…',
     'play_net_error' => 'Connexion impossible, réessaie',
+    'play_name_taken' => 'Pseudo déjà pris : choisis-en un autre, ou demande à l\'animateur de libérer ton pseudo',
+    'play_kicked' => 'Tu as été retiré de la partie par l\'hôte',
+    'play_rate_limited' => 'Trop de tentatives depuis ce réseau, réessaie dans quelques minutes',
 
     // --- Step 5: module cards / misc ---
     'module_word' => 'Module',
@@ -168,4 +175,5 @@ return [
     'game_show_list' => 'Afficher la liste',
     'game_not_host' => 'Cette partie n\'est plus contrôlée par cette page (autre onglet ou session). Rechargez la page.',
     'game_next_failed' => 'Impossible de charger la question suivante — nouvel essai automatique…',
+    'game_gone' => 'Cette partie est terminée ou introuvable (serveur redémarré ou partie expirée). Relancez le module pour en créer une nouvelle.',
 ];

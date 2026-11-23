@@ -15,9 +15,16 @@
  *   resume  (hôte)   : rechargement / reconnexion de l'hôte → même partie (même PIN)
  *   abort   (hôte)   : status=cancelled (annulation explicite ; une partie « ended » le reste)
  *   state   + host=1 : champs réservés à l'hôte (correctPlayers) seulement si host=1 ET host_auth
- *   join    (joueur) : pin + name → crée un joueur (ou reprend celui du même pseudo) → {pid}
- *   answer  (joueur) : pin + pid + choice → enregistre, +100 si correct
- *   state   (tous)   : renvoie l'état nettoyé (correctIndex masqué hors reveal/ended)
+ *   kick    (hôte)   : pin + pid → retire le joueur ; son pseudo redevient libre (« libérer » un
+ *                      fantôme : l'élève qui a perdu sa session rejoint avec le même pseudo) ;
+ *                      le téléphone exclu (son jeton) reçoit 'kicked' s'il tente de revenir seul
+ *   join    (joueur) : pin + name [+ token] → crée un joueur → {pid, token} ; un pseudo déjà
+ *                      pris n'est repris qu'avec le jeton de ce joueur (sinon 'name_taken')
+ *   answer  (joueur) : pin + pid + token + choice → enregistre, +100 si correct
+ *   state   (tous)   : renvoie l'état nettoyé (correctIndex masqué hors reveal/ended) ;
+ *                      « me » seulement avec pid + token valides ; pids des joueurs = hôte seul
+ * Actions hôte : POST uniquement. Limites par IP (fichiers, fenêtre glissante) : 429 'rate_limited'.
+ * Paramètres non scalaires (pin[]=…) : 400 'bad_request'.
  *
  * Erreurs : 'not_found' = le fichier de la partie n'existe PLUS (seul cas où un joueur
  * oublie sa session) ; 'busy' = lecture momentanément impossible (à réessayer).
@@ -32,8 +39,12 @@
 // une coupure réseau ou une longue explication => l'hôte perdait le contrôle de la partie.
 // Mode bibliothèque : index.php inclut ce fichier (define('GAME_LIB_ONLY', true)) pour
 // réutiliser les fonctions (annulation de l'ancienne partie) sans exécuter le contrôleur.
+require_once __DIR__ . '/client_ip.php';
 if (!defined('GAME_LIB_ONLY')) {
     ini_set('session.gc_maxlifetime', 31536000);
+    // Cookie de session durci (s'applique si game.php crée la session, p. ex. un joueur).
+    // HttpOnly, SameSite=Lax, Secure en HTTPS, mode strict (client_ip.php).
+    app_session_cookie_params('Lax');
     session_start();
     header('Content-Type: application/json; charset=utf-8');
 }
@@ -48,12 +59,105 @@ if (!defined('HOST_COOKIE')) define('HOST_COOKIE', 'lgbt_kahoot_host');
 
 /** Pose le cookie hôte (12 h). En-tête brut : compatible avec toutes les versions de PHP. */
 function host_cookie_set($pin, $key) {
-    $secure = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') ? '; Secure' : '';
+    // Secure aussi derrière le proxy HTTPS (X-Forwarded-Proto, cru seulement s'il vient du proxy).
+    $secure = request_is_https() ? '; Secure' : '';
     header('Set-Cookie: ' . HOST_COOKIE . '=' . $pin . '.' . $key
         . '; Max-Age=43200; Path=/; HttpOnly; SameSite=Lax' . $secure, false);
 }
 function host_cookie_clear() {
-    header('Set-Cookie: ' . HOST_COOKIE . '=deleted; Max-Age=0; Path=/; HttpOnly; SameSite=Lax', false);
+    $secure = request_is_https() ? '; Secure' : '';
+    header('Set-Cookie: ' . HOST_COOKIE . '=deleted; Max-Age=0; Path=/; HttpOnly; SameSite=Lax' . $secure, false);
+}
+
+/** Le joueur $pid prouve-t-il son identité (jeton secret remis au join) ? */
+function player_auth($game, $pid, $token) {
+    if (!is_string($pid) || $pid === '' || !is_string($token) || $token === '') return false;
+    if (!isset($game['players'][$pid]['token'])) return false;
+    return hash_equals((string)$game['players'][$pid]['token'], $token);
+}
+
+// --- Limitation de débit (fichiers + flock dans le dossier temporaire, par IP client) ---
+// Une classe entière (souvent plusieurs) partage UNE IP publique (NAT du lycée) : seuils larges,
+// fenêtre GLISSANTE (horodatages des événements, pas de remise à zéro brutale).
+if (!defined('GAME_RL_WINDOW'))     define('GAME_RL_WINDOW', 600);     // fenêtre glissante : 10 min
+if (!defined('GAME_RL_JOIN_MAX'))   define('GAME_RL_JOIN_MAX', 200);   // nouveaux joueurs (join RÉUSSIS) par IP
+if (!defined('GAME_RL_LOOKUP_MAX')) define('GAME_RL_LOOKUP_MAX', 200); // PIN inconnus par IP (anti-balayage)
+
+function game_rl_file($bucket) {
+    $dir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'lgbt_kahoot_rl';
+    if (!is_dir($dir)) { @mkdir($dir, 0700, true); }
+    // Purge best-effort des compteurs expirés.
+    if (mt_rand(1, 100) === 1) {
+        foreach ((array)glob($dir . DIRECTORY_SEPARATOR . '*.json') as $f) {
+            if (@filemtime($f) < time() - 2 * GAME_RL_WINDOW) { @unlink($f); }
+        }
+    }
+    return $dir . DIRECTORY_SEPARATOR . sha1($bucket . '|' . client_ip_bucket(client_ip())) . '.json';
+}
+
+/**
+ * $add = 1 : compte un événement ; $add = 0 : simple lecture. Renvoie true si l'IP a
+ * épuisé son quota de $max événements dans les GAME_RL_WINDOW dernières secondes
+ * (fenêtre glissante : liste d'horodatages). Sous flock(LOCK_EX).
+ */
+function game_rl($bucket, $max, $add) {
+    $fp = @fopen(game_rl_file($bucket), 'c+');
+    if (!$fp) return false; // pas de compteur disponible : on ne bloque pas le jeu
+    flock($fp, LOCK_EX);
+    $d = json_decode((string)stream_get_contents($fp), true);
+    $now = time();
+    $hits = array();
+    if (is_array($d)) {
+        foreach ($d as $t) {
+            if (is_int($t) && $t > $now - GAME_RL_WINDOW) $hits[] = $t;
+        }
+    }
+    if ($add) {
+        $hits[] = $now;
+        if (count($hits) > $max + 1) $hits = array_slice($hits, -($max + 1)); // taille bornée
+        ftruncate($fp, 0);
+        rewind($fp);
+        fwrite($fp, json_encode($hits));
+        fflush($fp);
+    }
+    flock($fp, LOCK_UN);
+    fclose($fp);
+    // Lecture : bloqué si le quota est déjà épuisé ; comptage : bloqué si cet événement le dépasse.
+    return $add ? count($hits) > $max : count($hits) >= $max;
+}
+
+/**
+ * Compteur des PIN inconnus à utiliser. Une requête qui porte des identifiants (cookie hôte
+ * pour CE PIN, ou jeton de joueur) vient d'une partie qui a existé (fichier effacé par un
+ * redémarrage du conteneur ou le ménage des 6 h) : elle n'est PAS comptée comme balayage de
+ * l'IP ('lookup', qui bloquerait les nouveaux joueurs de tout le lycée), mais dans un compteur
+ * séparé 'lookup_cred' (un identifiant inventé ne permet donc pas de balayer sans limite).
+ */
+function game_lookup_bucket($pin, $hasPlayerToken) {
+    $c = host_cookie_get();
+    return (($c && $c[0] === (string)$pin) || $hasPlayerToken) ? 'lookup_cred' : 'lookup';
+}
+
+/** Réponse 429 (le téléphone affiche un message « trop de tentatives »). */
+function game_rate_limited() {
+    http_response_code(429);
+    header('Retry-After: ' . GAME_RL_WINDOW);
+    jexit(['ok' => false, 'error' => 'rate_limited',
+        'message' => 'Trop de tentatives depuis ce réseau. Réessaie dans quelques minutes.']);
+}
+
+/** Les actions hôte modifient l'état : POST uniquement (pas de déclenchement par simple lien). */
+function require_post() {
+    if (!isset($_SERVER['REQUEST_METHOD']) || $_SERVER['REQUEST_METHOD'] !== 'POST') {
+        http_response_code(405);
+        header('Allow: POST');
+        jexit(['ok' => false, 'error' => 'method']);
+    }
+}
+
+/** Clé de comparaison d'un pseudo (décodé, minuscules, sans espaces autour). */
+function game_name_key($name) {
+    return mb_strtolower(trim(html_entity_decode((string)$name, ENT_QUOTES, 'UTF-8')), 'UTF-8');
 }
 /** Renvoie [pin, hostKey] lus dans le cookie hôte, ou null. */
 function host_cookie_get() {
@@ -346,10 +450,13 @@ function public_state($game, $pid = null, $hostView = false, $lang = null) {
     // $game['question'] suit la langue COURANTE de l'hôte -> un joueur resté sur la langue
     // initiale aurait suivi chaque changement de l'hôte.
     $playerLang = ($lang !== null && $lang !== '' && isset($qi18n[$lang])) ? $lang : null;
+    // Identifiants des joueurs (pid) : RÉSERVÉS à la page hôte authentifiée (bouton
+    // « exclure ») ; jamais renvoyés aux autres joueurs. Le jeton (token) n'est jamais renvoyé ici.
+    $isHost = $hostView && host_auth($game);
     $players = [];
     foreach ($game['players'] as $id => $p) {
         $players[] = [
-            'pid'      => $id,
+            'pid'      => (string)$id,
             'name'     => $p['name'],
             'score'    => (int)$p['score'],
             'answered' => !empty($p['answered']),
@@ -357,6 +464,11 @@ function public_state($game, $pid = null, $hostView = false, $lang = null) {
     }
     // Classement (par score décroissant) — utile pour lobby et fin.
     usort($players, function ($a, $b) { return $b['score'] - $a['score']; });
+    $myRank = null;
+    foreach ($players as $i => $row) {
+        if ($pid !== null && $row['pid'] === (string)$pid) $myRank = $i + 1;
+        if (!$isHost) unset($players[$i]['pid']);
+    }
 
     $q = null;
     if (!empty($game['question'])) {
@@ -414,8 +526,8 @@ function public_state($game, $pid = null, $hostView = false, $lang = null) {
     // Panneau "bonnes réponses" — RÉSERVÉ À L'HÔTE (jamais envoyé aux joueurs).
     // Calculé côté serveur à partir du vrai correctIndex, y compris pendant la phase 'question'
     // (mise à jour en direct pour l'hôte), sans jamais révéler la bonne réponse aux joueurs.
-    if ($hostView && host_auth($game)) {
-        $ci = (isset($game['question']) && isset($game['question']['correctIndex']))
+    if ($isHost) {
+        $ci =(isset($game['question']) && isset($game['question']['correctIndex']))
             ? (int)$game['question']['correctIndex'] : null;
         $correctCount = 0;
         $correctPlayers = [];
@@ -430,7 +542,8 @@ function public_state($game, $pid = null, $hostView = false, $lang = null) {
         $out['correctCount'] = $correctCount;
         $out['correctPlayers'] = $correctPlayers;
     }
-    // Vue personnelle du joueur (son propre choix / score).
+    // Vue personnelle du joueur (son propre choix / score / rang). $pid n'est passé ici
+    // qu'après vérification de son jeton (player_auth) par l'appelant.
     if ($pid !== null && isset($game['players'][$pid])) {
         $me = $game['players'][$pid];
         $out['me'] = [
@@ -438,6 +551,7 @@ function public_state($game, $pid = null, $hostView = false, $lang = null) {
             'score'      => (int)$me['score'],
             'answered'   => !empty($me['answered']),
             'lastChoice' => isset($me['lastChoice']) ? $me['lastChoice'] : null,
+            'rank'       => $myRank,
         ];
     }
     return $out;
@@ -445,11 +559,19 @@ function public_state($game, $pid = null, $hostView = false, $lang = null) {
 
 if (defined('GAME_LIB_ONLY')) return; // inclus par index.php : fonctions seulement
 
+// Paramètres attendus en chaînes : un tableau (pin[]=…) provoquait un TypeError (500).
+foreach (array('action', 'pin', 'name', 'token', 'pid', 'lang', 'choice', 'host') as $k) {
+    if (isset($_REQUEST[$k]) && !is_string($_REQUEST[$k])) {
+        http_response_code(400);
+        jexit(['ok' => false, 'error' => 'bad_request']);
+    }
+}
 $action = isset($_REQUEST['action']) ? $_REQUEST['action'] : '';
 
 switch ($action) {
 
     case 'create': {
+        require_post();
         cleanup_old($GAME_DIR);
         if (!isset($_SESSION['level'])) jerr('no_level');
         // Seul l'hôte (qui a validé une clé d'accès via index.php) peut créer une partie.
@@ -483,6 +605,7 @@ switch ($action) {
     }
 
     case 'resume': {
+        require_post();
         // Rechargement / reconnexion de la page hôte : reprise de la MÊME partie (même PIN,
         // QR, joueurs, scores) au lieu d'en créer une nouvelle et vide. Le PIN vient de la
         // session, ou à défaut du cookie hôte (session PHP perdue ou régénérée).
@@ -522,6 +645,7 @@ switch ($action) {
     }
 
     case 'setq': {
+        require_post();
         $pin = isset($_REQUEST['pin']) ? $_REQUEST['pin'] : (isset($_SESSION['game_pin']) ? $_SESSION['game_pin'] : '');
         // La question courante est lue dans la session de l'hôte (hors verrou : pas d'accès fichier).
         $cq  = current_question_from_session();
@@ -583,6 +707,7 @@ switch ($action) {
 
     case 'reveal':
     case 'end': {
+        require_post();
         $pin = isset($_REQUEST['pin']) ? $_REQUEST['pin'] : (isset($_SESSION['game_pin']) ? $_SESSION['game_pin'] : '');
         $newStatus = ($action === 'end') ? 'ended' : 'reveal';
         $sid = session_id();
@@ -602,6 +727,7 @@ switch ($action) {
     }
 
     case 'abort': {
+        require_post();
         // Annulation EXPLICITE par l'hôte : status=cancelled (les téléphones affichent
         // « partie annulée » et oublient leur session). Le fichier est purgé par cleanup_old.
         // Une partie déjà terminée reste « ended » ; 'busy' persistant => erreur (le client réessaie).
@@ -613,9 +739,32 @@ switch ($action) {
         jexit(['ok' => true, 'result' => $r]);
     }
 
+    case 'kick': {
+        // L'hôte exclut un joueur : il est retiré de la partie et son pseudo redevient LIBRE
+        // (« libérer » le pseudo d'un élève qui a perdu sa session : il rejoint avec le même
+        // pseudo, nouveau joueur à 0 point). Seul le jeton du joueur exclu est mémorisé : son
+        // téléphone ne peut pas revenir automatiquement (join => 'kicked'). L'hôte peut
+        // exclure de nouveau un élève qui revient à la main.
+        require_post();
+        $pin = isset($_REQUEST['pin']) ? $_REQUEST['pin'] : (isset($_SESSION['game_pin']) ? $_SESSION['game_pin'] : '');
+        $kpid = isset($_REQUEST['pid']) ? (string)$_REQUEST['pid'] : '';
+        try {
+            $game = mutate_game($GAME_DIR, $pin, function (&$g) use ($kpid) {
+                if (!host_auth($g)) throw new GameError('not_host');
+                if ($kpid === '' || !isset($g['players'][$kpid])) return; // déjà exclu : rien à faire
+                if (!isset($g['kickedTokens']) || !is_array($g['kickedTokens'])) $g['kickedTokens'] = array();
+                if (!empty($g['players'][$kpid]['token'])) $g['kickedTokens'][(string)$g['players'][$kpid]['token']] = 1;
+                unset($g['players'][$kpid]);
+            });
+        } catch (GameError $e) { jerr($e->getMessage()); }
+        if (!$game) jerr('not_found');
+        jexit(public_state($game, null, true));
+    }
+
     case 'join': {
-        $pin  = isset($_REQUEST['pin']) ? trim($_REQUEST['pin']) : '';
-        $name = isset($_REQUEST['name']) ? trim($_REQUEST['name']) : '';
+        $pin   = isset($_REQUEST['pin']) ? trim($_REQUEST['pin']) : '';
+        $name  = isset($_REQUEST['name']) ? trim($_REQUEST['name']) : '';
+        $token = isset($_REQUEST['token']) ? (string)$_REQUEST['token'] : '';
         if ($name === '') jerr('no_name');
         // Nettoyage / limite de longueur du pseudo.
         // On décode d'abord : le téléphone peut renvoyer le pseudo déjà échappé (celui reçu
@@ -623,36 +772,59 @@ switch ($action) {
         $plain = html_entity_decode($name, ENT_QUOTES, 'UTF-8');
         $name  = mb_substr(htmlspecialchars($plain, ENT_QUOTES, 'UTF-8'), 0, 24);
         // Clé de comparaison = pseudo TRONQUÉ décodé (comme celui stocké), sinon un pseudo > 24 car. créerait un doublon.
-        $key   = mb_strtolower(trim(html_entity_decode($name, ENT_QUOTES, 'UTF-8')), 'UTF-8');
-        $pid  = rand_hex(8);
+        $key   = game_name_key($name);
+        $pid   = rand_hex(8);
+        $newToken = rand_hex(16); // 128 bits : secret du joueur, renvoyé à LUI SEUL
         $reconnected = false;
+        // Limites par IP (lues ici, comptées après) : PIN inconnus (balayage) et nouveaux joueurs.
+        // Seuls les join RÉUSSIS d'un nouveau joueur sont comptés (pas les refus ni les reprises).
+        $lookupBucket = game_lookup_bucket($pin, $token !== '');
+        $lookupLimited = game_rl($lookupBucket, GAME_RL_LOOKUP_MAX, 0);
+        $limited = $lookupLimited || game_rl('join', GAME_RL_JOIN_MAX, 0);
         try {
-            $game = mutate_game($GAME_DIR, $pin, function (&$g) use (&$pid, $name, $key, &$reconnected) {
-                // Rejoindre / revenir est possible à TOUT moment (lobby, question, reveal)
-                // tant que la partie n'est ni terminée ni annulée.
-                if ($g['status'] === 'ended' || $g['status'] === 'cancelled') throw new GameError('ended');
-                // Reconnexion : si un joueur porte déjà ce pseudo (sortie accidentelle / perte de
-                // connexion), on le réutilise tel quel => score et progression conservés.
+            $game = mutate_game($GAME_DIR, $pin, function (&$g) use (&$pid, $name, $key, $token, $newToken, $limited, $lookupLimited, &$reconnected) {
+                // Téléphone exclu par l'hôte (son ancien jeton) : pas de retour automatique.
+                if ($token !== '' && !empty($g['kickedTokens'][$token])) throw new GameError('kicked');
+                // Reconnexion : seulement avec le jeton secret du joueur qui porte ce pseudo
+                // (sortie accidentelle / perte de connexion) => score et progression conservés.
                 foreach ($g['players'] as $existingPid => $p) {
-                    if (isset($p['name']) && mb_strtolower(trim(html_entity_decode($p['name'], ENT_QUOTES, 'UTF-8')), 'UTF-8') === $key) {
-                        $pid = $existingPid;
+                    if (isset($p['name']) && game_name_key($p['name']) === $key) {
+                        if (!player_auth($g, (string)$existingPid, $token)) {
+                            if ($lookupLimited) throw new GameError('rate_limited');
+                            throw new GameError('name_taken');
+                        }
+                        if ($g['status'] === 'ended' || $g['status'] === 'cancelled') throw new GameError('ended');
+                        $pid = (string)$existingPid;
                         $reconnected = true;
                         return;
                     }
                 }
+                if ($limited) throw new GameError('rate_limited');
+                // Rejoindre est possible à TOUT moment (lobby, question, reveal)
+                // tant que la partie n'est ni terminée ni annulée.
+                if ($g['status'] === 'ended' || $g['status'] === 'cancelled') throw new GameError('ended');
                 if (count($g['players']) >= 200) throw new GameError('full');
                 $g['players'][$pid] = array(
                     'name'       => $name,
                     'score'      => 0,
                     'answered'   => false,
                     'lastChoice' => null,
+                    'token'      => $newToken,
                 );
             });
-        } catch (GameError $e) { jerr($e->getMessage()); }
-        if (!$game) jerr('not_found');
+        } catch (GameError $e) {
+            if ($e->getMessage() === 'rate_limited') game_rate_limited();
+            jerr($e->getMessage());
+        }
+        if (!$game) {
+            if (game_rl($lookupBucket, GAME_RL_LOOKUP_MAX, 1) || $lookupLimited) game_rate_limited();
+            jerr('not_found');
+        }
+        if (!$reconnected) game_rl('join', GAME_RL_JOIN_MAX, 1);
         jexit(array(
             'ok'          => true,
             'pid'         => $pid,
+            'token'       => $game['players'][$pid]['token'],
             'name'        => $game['players'][$pid]['name'], // casse d'origine conservée
             'status'      => $game['status'],
             'reconnected' => $reconnected,
@@ -661,12 +833,16 @@ switch ($action) {
 
     case 'answer': {
         $pin    = isset($_REQUEST['pin']) ? trim($_REQUEST['pin']) : '';
-        $pid    = isset($_REQUEST['pid']) ? $_REQUEST['pid'] : '';
+        $pid    = isset($_REQUEST['pid']) ? (string)$_REQUEST['pid'] : '';
+        $token  = isset($_REQUEST['token']) ? (string)$_REQUEST['token'] : '';
         $choice = isset($_REQUEST['choice']) ? (int)$_REQUEST['choice'] : 0;
         $lang   = isset($_REQUEST['lang']) ? (string)$_REQUEST['lang'] : null;
+        $lookupBucket = game_lookup_bucket($pin, $pid !== '' && $token !== '');
+        $limited = game_rl($lookupBucket, GAME_RL_LOOKUP_MAX, 0);
         try {
-            $game = mutate_game($GAME_DIR, $pin, function (&$g) use ($pid, $choice) {
-                if (!isset($g['players'][$pid])) throw new GameError('no_player');
+            $game = mutate_game($GAME_DIR, $pin, function (&$g) use ($pid, $token, $choice, $limited) {
+                // Seul le joueur lui-même (pid + jeton secret) peut répondre pour ce pid.
+                if (!player_auth($g, $pid, $token)) throw new GameError($limited ? 'rate_limited' : 'no_player');
                 if ($g['status'] !== 'question') throw new GameError('not_open');
                 if (!empty($g['players'][$pid]['answered'])) return; // déjà répondu : on ignore
                 $g['players'][$pid]['answered']   = true;
@@ -676,26 +852,45 @@ switch ($action) {
                     $g['players'][$pid]['score'] += 100;
                 }
             });
-        } catch (GameError $e) { jerr($e->getMessage()); }
-        if (!$game) jerr('not_found');
+        } catch (GameError $e) {
+            if ($e->getMessage() === 'rate_limited') game_rate_limited();
+            jerr($e->getMessage());
+        }
+        if (!$game) {
+            if (game_rl($lookupBucket, GAME_RL_LOOKUP_MAX, 1) || $limited) game_rate_limited();
+            jerr('not_found');
+        }
         jexit(public_state($game, $pid, false, $lang));
     }
 
     case 'state': {
-        $pin  = isset($_REQUEST['pin']) ? trim($_REQUEST['pin']) : '';
-        $pid  = isset($_REQUEST['pid']) ? $_REQUEST['pid'] : null;
+        $pin   = isset($_REQUEST['pin']) ? trim($_REQUEST['pin']) : '';
+        $pid   = isset($_REQUEST['pid']) ? (string)$_REQUEST['pid'] : null;
+        $token = isset($_REQUEST['token']) ? (string)$_REQUEST['token'] : '';
         // Langue CHOISIE PAR LE JOUEUR (drapeau play.php), indépendante de celle de l'hôte.
         // Validée dans public_state() contre la carte qi18n précalculée au setq ; inconnue
         // ou absente -> repli silencieux sur la langue de l'hôte (jamais d'erreur).
         $lang = isset($_REQUEST['lang']) ? (string)$_REQUEST['lang'] : null;
         // Lecture seule : on libère tout de suite le verrou de session (polling fréquent).
         session_write_close();
+        // Hôte (cookie de ce PIN) ou joueur (pid + jeton) : compteur séparé (game_lookup_bucket).
+        $lookupBucket = game_lookup_bucket($pin, $pid !== null && $pid !== '' && $token !== '');
+        $limited = game_rl($lookupBucket, GAME_RL_LOOKUP_MAX, 0);
         $game = load_game($GAME_DIR, $pin);
-        if ($game === null) jerr('not_found'); // la partie n'existe plus (seul cas « définitif »)
+        if ($game === null) {
+            // PIN inconnu : compté (anti-balayage des PIN), 429 au-delà du seuil.
+            if (game_rl($lookupBucket, GAME_RL_LOOKUP_MAX, 1) || $limited) game_rate_limited();
+            jerr('not_found'); // la partie n'existe plus (seul cas « définitif »)
+        }
         if ($game === false) jerr('busy');     // échec passager : le client réessaie
+        // « me » (score, choix, rang) seulement pour le joueur qui prouve son jeton.
+        $pidOk = ($pid !== null && player_auth($game, $pid, $token)) ? $pid : null;
+        // IP en dépassement : seuls le joueur authentifié et l'hôte continuent (même réponse
+        // 429 qu'un PIN inconnu : le balayage n'apprend rien).
+        if ($limited && $pidOk === null && !host_auth($game)) game_rate_limited();
         // Champs hôte uniquement si la page hôte le demande explicitement (host=1) ET s'authentifie.
         $hostView = isset($_REQUEST['host']) && $_REQUEST['host'] === '1';
-        jexit(public_state($game, $pid, $hostView, $lang));
+        jexit(public_state($game, $pidOk, $hostView, $lang));
     }
 
     default:

@@ -17,10 +17,10 @@ function send_results_email($to, $subject, $htmlBody) {
     // accepte le courrier sans authentification (cf. config admin).
     $missing = array();
     if (empty($SMTP_HOST)) { $missing[] = 'SMTP_HOST vide'; }
-    if (!filter_var($to, FILTER_VALIDATE_EMAIL)) { $missing[] = "adresse destinataire invalide ('$to')"; }
+    if (!filter_var($to, FILTER_VALIDATE_EMAIL)) { $missing[] = 'adresse destinataire invalide'; } // jamais l'adresse dans les logs
     if (!empty($missing)) {
         $reason = 'Envoi annule : ' . implode(', ', $missing);
-        $GLOBALS['mail_last_error'] = $reason;   // lisible par l'auto-test web
+        $GLOBALS['mail_last_error'] = $reason;
         error_log('[mail] ' . $reason);
         return false;
     }
@@ -37,13 +37,17 @@ function send_results_email($to, $subject, $htmlBody) {
     $mail = new PHPMailer(true);
     try {
         $mail->isSMTP();
-        // Trace SMTP detaillee dans les logs du conteneur (connexion, auth, TLS...)
-        $mail->SMTPDebug   = 2; // SMTP::DEBUG_SERVER
-        $mail->Debugoutput = function ($str, $level) {
-            error_log('[mail][smtp] ' . trim($str));
-            if (!isset($GLOBALS['mail_debug'])) { $GLOBALS['mail_debug'] = ''; }
-            $GLOBALS['mail_debug'] .= trim($str) . "\n"; // lisible par l'auto-test web
-        };
+        // Production : aucune trace SMTP (elle contiendrait le destinataire et tout le message
+        // de resultats). Diagnostic seulement avec MAIL_DEBUG=1 cote serveur, et alors
+        // uniquement dans les logs du conteneur (jamais dans la reponse HTTP).
+        if (getenv('MAIL_DEBUG') === '1') {
+            $mail->SMTPDebug   = 2; // SMTP::DEBUG_SERVER
+            $mail->Debugoutput = function ($str, $level) {
+                error_log('[mail][smtp] ' . trim($str));
+            };
+        } else {
+            $mail->SMTPDebug   = 0;
+        }
         $mail->Host       = $SMTP_HOST;
         $mail->SMTPAuth   = $useAuth;
         if ($useAuth) {
@@ -77,8 +81,9 @@ function send_results_email($to, $subject, $htmlBody) {
         $mail->send();
         return true;
     } catch (Exception $e) {
-        $GLOBALS['mail_last_error'] = $mail->ErrorInfo;   // lisible par l'auto-test web
-        error_log('Envoi e-mail resultats echoue: ' . $mail->ErrorInfo);
+        $GLOBALS['mail_last_error'] = $mail->ErrorInfo;
+        // ErrorInfo peut citer le destinataire refuse : on masque les adresses e-mail.
+        error_log('Envoi e-mail resultats echoue: ' . preg_replace('/[^\s<>()\'":,;]+@[^\s<>()\'":,;]+/', '***@***', $mail->ErrorInfo));
         return false;
     }
 }

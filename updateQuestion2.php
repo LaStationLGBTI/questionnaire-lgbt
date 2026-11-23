@@ -38,6 +38,37 @@ function uq_next_payload() {
 	return $p;
 }
 
+/**
+ * Valide la réponse postée (« choise ») pour la question n° $L selon son type ; renvoie la
+ * valeur à enregistrer, ou null si elle est invalide. Formats produits par index.php :
+ *   - qcm / echelle : numéro du bouton cliqué (1..5, seulement une réponse non vide de CETTE
+ *     question) ou -1 (bouton « passer » / Mode Jeu, l'hôte avance sans répondre) ;
+ *   - lien / mct : "<id>" puis des paires "&&Q@<ligne>|R@<n>" (localStorage lastationlienvar).
+ * Aucun séparateur « __ » / « || » ne peut passer : une réponse ne peut pas en fabriquer d'autres.
+ */
+function uq_valid_choice($raw, $L) {
+	if (!is_string($raw) || $L < 1) return null;
+	$types = explode("__", $_SESSION["qtype"]);
+	$ids = explode("__", $_SESSION["IdInUse"]);
+	$type = isset($types[$L]) ? $types[$L] : '';
+	$qid = isset($ids[$L]) ? (string)$ids[$L] : '';
+	if (!ctype_digit($qid)) return null;
+	if ($type === 'lien' || $type === 'mct') {
+		if (!preg_match('/^\d{1,10}((?:&&Q@\d{1,3}\|R@\d{1,3}){0,50})$/', $raw, $m)) return null;
+		// L'id en tête est toujours celui de la question courante (jamais celui envoyé).
+		return $qid . $m[1];
+	}
+	if ($type === 'qcm' || $type === 'echelle') {
+		if ($raw === '-1') return '-1';
+		if (!preg_match('/^[1-5]$/', $raw)) return null;
+		$reps = explode("__", (string)$_SESSION["Rep" . $raw]);
+		$opt = isset($reps[$L]) ? $reps[$L] : null;
+		if ($opt === null || $opt === 'null' || trim($opt) === '') return null;
+		return $raw;
+	}
+	return null;
+}
+
 if(isset($_SESSION["finish"]))
 if($_SESSION["finish"] == 1)
 {
@@ -62,20 +93,35 @@ if (isset($_SESSION['start'])) {
 		// Déjà avancé (requête précédente traitée, réponse perdue) : on renvoie la question courante.
 		$prochaineQ = uq_next_payload();
 	} else {
+	// Client en avance sur le serveur (onglet périmé d'un autre module, requête forgée) :
+	// on refuse, rien n'est enregistré ni avancé.
+	if ($uq_expect !== null && $uq_expect > $uq_L) {
+		http_response_code(400);
+		echo "Erreur : question inattendue.";
+		exit();
+	}
 	if ($_SERVER["REQUEST_METHOD"] == "POST") {
 		if(isset($_POST['choise']))
 		{
+		// Liste blanche selon le type de la question COURANTE (jamais une autre question) :
+		// une réponse invalide est refusée (HTTP 400), rien n'est enregistré ni avancé.
+		$uq_choice = uq_valid_choice($_POST['choise'], (int)$_SESSION["LastQuestion"]);
+		if ($uq_choice === null) {
+			http_response_code(400);
+			echo "Erreur : réponse invalide.";
+			exit();
+		}
 		if(isset($_SESSION['reponses']))
-		{  
+		{
 			if(explode("__",$_SESSION["qtype"])[$_SESSION["LastQuestion"]] == "lien" || explode("__",$_SESSION["qtype"])[$_SESSION["LastQuestion"]] == "mct"){
-			$_SESSION['reponses'] .= "__Q@".htmlspecialchars($_POST['choise']);
+			$_SESSION['reponses'] .= "__Q@".htmlspecialchars($uq_choice);
 			}
 			else
-			$_SESSION['reponses'] .= "__Q@".explode("__", $_SESSION["IdInUse"])[$_SESSION["LastQuestion"]]."||R@".htmlspecialchars($_POST['choise']);
+			$_SESSION['reponses'] .= "__Q@".explode("__", $_SESSION["IdInUse"])[$_SESSION["LastQuestion"]]."||R@".htmlspecialchars($uq_choice);
 		}
 		else
 		{
-			$_SESSION['reponses']  = "Q@".explode("__", $_SESSION["IdInUse"])[$_SESSION["LastQuestion"]]."||R@".htmlspecialchars($_POST['choise']);
+			$_SESSION['reponses']  = "Q@".explode("__", $_SESSION["IdInUse"])[$_SESSION["LastQuestion"]]."||R@".htmlspecialchars($uq_choice);
 		}
 		}
 	}
@@ -100,52 +146,12 @@ if (isset($_SESSION['start'])) {
 		$prochaineQ  .= "__" . explode("__",$_SESSION["qtype"])[$_SESSION["LastQuestion"]]; //2 type de la dernière question
 		// explication de la dernière question (placée en dernier : peut contenir des espaces)
 		$prochaineQ  .= "__" . (isset($_SESSION["expliqs"]) ? explode("__",$_SESSION["expliqs"])[$_SESSION["LastQuestion"]] : ""); //3
-// Mode Jeu (Kahoot) : aucune écriture en base, aucun e-mail. Le classement se fait
-// côté game.php (fichier de partie). On se contente de marquer la fin.
+// RGPD (art. 9) : RIEN n'est écrit en base ici. Les réponses restent en session et ne sont
+// enregistrées dans GSDatabaseR qu'à la validation du formulaire final AVEC consentement
+// (index.php, POST acc + consent_rgpd). Sans consentement, rien n'est jamais stocké.
+// Mode Jeu (Kahoot) : aucune écriture en base, aucun e-mail (classement côté game.php).
 if (empty($_SESSION['game_mode'])) {
-$servername = "localhost";
-$username = "root";
-$password = "";
-$database = "lastation";
-
-try {
-    $conn = new PDO("mysql:host=$DB_HOSTNAME;dbname=$DB_NAME;charset=utf8", $DB_USERNAME, $DB_PASSWORD);
-        $conn->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
-} catch (PDOException $e) {
-    error_log('[updateQuestion2] ' . $e->getMessage());
-    echo "Erreur de connexion à la base de données.";
-}
-if(!isset($_SESSION["genre"]))
-{
-	$_SESSION["genre"] = 0;
-}
-if(!isset($_SESSION["orient"]))
-{
-	$_SESSION["orient"] = 0;
-}
-if(!isset($_SESSION["reponses"]))
-{
-	$_SESSION["reponses"] = "null";
-}
-if(!isset($_SESSION["emailr"]))
-{
-	$_SESSION["emailr"] = "null";
-}
-// Minimisation RGPD : ni l'IP du répondant ni son e-mail ne sont stockés avec les réponses
-// (l'IP de sécurité est déjà journalisée à l'entrée par clé dans access_log ; l'e-mail ne sert
-// qu'à l'envoi des résultats depuis la session).
-// Catégorisation par groupe : on enregistre la clé d'accès utilisée (colonne ajoutée
-// à la volée si absente) pour pouvoir séparer les statistiques par groupe de répondants.
-// Si la migration échoue pour une raison quelconque (droits DB, etc.), on insère quand
-// même la réponse, sans la colonne access_key : l'insertion ne doit jamais être bloquée.
-access_ensure_responses_key_column($conn);
-try {
-	$conn->prepare("INSERT INTO GSDatabaseR (ip, genre, orientation, reponse, repmail, lang, access_key) VALUES (?,?,?,?,?,?,?)")->execute(['', $_SESSION["genre"], $_SESSION["orient"], $_SESSION['reponses'], '', $_SESSION["language"], $_SESSION['access_key']]);
-} catch (PDOException $e) {
-	error_log('[updateQuestion2] insert sans access_key (migration indisponible) : ' . $e->getMessage());
-	$conn->prepare("INSERT INTO GSDatabaseR (ip, genre, orientation, reponse, repmail, lang) VALUES (?,?,?,?,?,?)")->execute(['', $_SESSION["genre"], $_SESSION["orient"], $_SESSION['reponses'], '', $_SESSION["language"]]);
-}
-	$_SESSION["id_user"] = $conn->lastInsertId();
+	$_SESSION["pending_store"] = 1;
 }
 	$_SESSION["LastQuestion"] += 1;
 	$_SESSION["finish"] = 1;

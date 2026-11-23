@@ -83,6 +83,8 @@ return [
     'score_summary' => 'Du hast {correct} von {total} Fragen richtig beantwortet.',
     'email_greeting' => '<p>Vielen Dank für deine Teilnahme. Hier sind deine Ergebnisse:</p>',
     'email_subject' => 'Deine Ergebnisse - La Station LGBTQIA+',
+    'rate_limited_store' => 'Von dieser Verbindung wurden in der letzten Stunde zu viele Fragebögen abgeschickt: Deine Antworten wurden nicht gespeichert und es wurde keine E-Mail verschickt. Deine Ergebnisse bleiben auf dieser Seite sichtbar.',
+    'rate_limited_mail' => 'Von dieser Verbindung wurden in der letzten Stunde zu viele Ergebnis-E-Mails verschickt: Es wurde keine E-Mail verschickt. Deine Ergebnisse bleiben auf dieser Seite sichtbar.',
 
     // --- Step 2: index.php game-host ($kh) strings (two-branch fr/en -> French fallback) ---
     'game_mode_title' => 'Spielmodus',
@@ -100,6 +102,8 @@ return [
     'game_error' => 'Spielfehler. Bitte erneut versuchen.',
     'pts' => 'Pkt.',
     'cancel_game_confirm' => 'Spiel abbrechen? Die Spieler werden getrennt.',
+    'kick_player_confirm' => 'Diesen Spieler aus dem Spiel entfernen?',
+    'kick_player_title' => 'Diesen Spieler entfernen',
     'no_players' => 'Keine Spieler.',
 
     // --- Step 2: access.php local $texts (access_texts) ---
@@ -150,6 +154,9 @@ return [
     'play_question_word' => 'Frage',
     'play_reconnecting' => 'Verbindung verloren — erneuter Versuch…',
     'play_net_error' => 'Keine Verbindung, bitte erneut versuchen',
+    'play_name_taken' => 'Name schon vergeben: wähle einen anderen oder bitte die Spielleitung, deinen Namen freizugeben',
+    'play_kicked' => 'Der Host hat dich aus dem Spiel entfernt',
+    'play_rate_limited' => 'Zu viele Versuche aus diesem Netzwerk, versuche es in ein paar Minuten erneut',
 
     // --- Step 5: module cards / misc ---
     'module_word' => 'Modul',
@@ -168,4 +175,5 @@ return [
     'game_show_list' => 'Liste anzeigen',
     'game_not_host' => 'Diese Seite steuert das Spiel nicht mehr (anderer Tab oder andere Sitzung). Bitte die Seite neu laden.',
     'game_next_failed' => 'Nächste Frage konnte nicht geladen werden — automatischer neuer Versuch…',
+    'game_gone' => 'Dieses Spiel ist beendet oder nicht mehr auffindbar (Server neu gestartet oder Spiel abgelaufen). Starte das Modul neu, um ein neues Spiel zu erstellen.',
 ];

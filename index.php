@@ -26,43 +26,10 @@ if (PHP_SAPI === 'cli') {
     exit($ok ? 0 : 1);
 }
 
-// --- Auto-test SMTP par URL (TEMPORAIRE : a retirer apres le test) ---
-// Permet de tester l'envoi depuis le navigateur, sans acces au serveur.
-
-// Avant de pousser : remplacez le jeton ci-dessous par une chaine aleatoire a vous.
-if (isset($_GET['selftest'])) {
-    $SELFTEST_TOKEN = 'AowGKhu4zgf2QxkZVC5tJNyU'; // votre jeton aleatoire
-    header('Content-Type: text/plain; charset=UTF-8');
-    if ($SELFTEST_TOKEN === '' || (string) $_GET['selftest'] !== $SELFTEST_TOKEN) {
-        http_response_code(403);
-        echo "Acces refuse : jeton invalide.\n";
-        exit;
-    }
-    $to = isset($_GET['to']) ? trim($_GET['to']) : '';
-    require_once __DIR__ . '/conf.php';
-    require_once __DIR__ . '/mailer.php';
-    echo "== Auto-test SMTP ==\n";
-    echo 'SMTP_HOST : ' . (!empty($SMTP_HOST) ? 'defini' : 'VIDE') . "\n";
-    echo 'SMTP_USER : ' . (!empty($SMTP_USER) ? 'defini' : 'VIDE') . "\n";
-    echo 'SMTP_PASS : ' . (!empty($SMTP_PASS) ? 'defini' : 'VIDE') . "\n";
-    echo 'Destinataire : ' . $to . "\n\n";
-    $ok = send_results_email(
-        $to,
-        'Test SMTP - La Station LGBTQIA+',
-        '<html><head><meta charset="UTF-8"></head><body><p>Message de test (auto-test web).</p></body></html>'
-    );
-    echo $ok
-        ? "Resultat : ENVOYE (verifiez la boite de reception, y compris les spams)\n"
-        : "Resultat : ECHEC\n";
-    if (!$ok && !empty($GLOBALS['mail_last_error'])) {
-        echo 'Raison : ' . $GLOBALS['mail_last_error'] . "\n";
-    }
-    if (!empty($GLOBALS['mail_debug'])) {
-        echo "\n--- Trace SMTP ---\n" . $GLOBALS['mail_debug'];
-    }
-    exit;
-}
 ini_set('session.gc_maxlifetime', 31536000);
+// Cookie de session durci (HttpOnly, SameSite=Lax, Secure en HTTPS, mode strict) : client_ip.php.
+require_once __DIR__ . '/client_ip.php';
+app_session_cookie_params('Lax');
 session_start();
 // Ne pas exposer les erreurs PHP au public (mettre APP_DEBUG=1 côté serveur pour le dev).
 if (getenv('APP_DEBUG') === '1') {
@@ -90,7 +57,7 @@ if (isset($_GET['back'])) {
     foreach (['level', 'start', 'LastQuestion', 'TotalQuestions', 'QuestionToUse',
               'Rep1', 'Rep2', 'Rep3', 'Rep4', 'Rep5', 'IdInUse', 'answer', 'qtype',
               'expliqs', 'reponses', 'id_user', 'finish', 'acc', 'genre', 'orient', 'emailr',
-              'mail_sent', 'game_mode', 'game_pin', 'q_lang'] as $k) {
+              'mail_sent', 'game_mode', 'game_pin', 'q_lang', 'pending_store', 'mail_allowed'] as $k) {
         unset($_SESSION[$k]);
     }
     header('Location: index.php');
@@ -1436,6 +1403,8 @@ if (!isset($_SESSION["start"])) {
     .kh-url { font-size:13px; color:#666; word-break:break-all; }
     .kh-players { display:flex; flex-wrap:wrap; gap:8px; justify-content:center; margin:16px 0; }
     .kh-chip { background:#f0ecfb; color:#5a3a86; font-weight:700; padding:7px 14px; border-radius:30px; font-size:15px; }
+    .kh-kick { margin:0 0 0 8px; padding:0 4px; border:0; background:transparent; color:inherit; font-size:17px; line-height:1; font-weight:700; cursor:pointer; opacity:.6; width:auto; }
+    .kh-kick:hover { opacity:1; }
     .kh-chip.ans { background:#cdeccd; color:#1c6b1c; }
     .kh-btn { border:none; border-radius:40px; padding:14px 30px; font-size:18px; font-weight:800;
         color:#fff; background:#5cb37a; cursor:pointer; }
@@ -1567,7 +1536,9 @@ if (!isset($_SESSION["start"])) {
         hideList:   <?php echo json_encode(t('game_hide_list'), JSON_UNESCAPED_UNICODE | JSON_HEX_TAG); ?>,
         showList:   <?php echo json_encode(t('game_show_list'), JSON_UNESCAPED_UNICODE | JSON_HEX_TAG); ?>,
         notHost:    <?php echo json_encode(t('game_not_host'), JSON_UNESCAPED_UNICODE | JSON_HEX_TAG); ?>,
-        nextFailed: <?php echo json_encode(t('game_next_failed'), JSON_UNESCAPED_UNICODE | JSON_HEX_TAG); ?>
+        nextFailed: <?php echo json_encode(t('game_next_failed'), JSON_UNESCAPED_UNICODE | JSON_HEX_TAG); ?>,
+        gone:       <?php echo json_encode(t('game_gone'), JSON_UNESCAPED_UNICODE | JSON_HEX_TAG); ?>,
+        rateLimited: <?php echo json_encode(t('play_rate_limited'), JSON_UNESCAPED_UNICODE | JSON_HEX_TAG); ?>
     };
     // Lancement neuf (POST start de ce chargement) : on crée directement une partie, sans reprise.
     var GAME_FRESH = <?php echo !empty($game_fresh) ? 'true' : 'false'; ?>;
@@ -1581,7 +1552,8 @@ if (!isset($_SESSION["start"])) {
         var req = fetch("game.php", { method:"POST", credentials:"same-origin", cache:"no-store",
             headers:{ "Content-Type":"application/x-www-form-urlencoded" }, body: body
         }).then(function (r) {
-            if (!r.ok) throw new Error("http " + r.status);
+            // 429 = limite de débit : réponse JSON normale ({error:"rate_limited"}), pas une coupure.
+            if (!r.ok && r.status !== 429) throw new Error("http " + r.status);
             return r.json();
         });
         // Délai max : une requête bloquée (réseau coupé) ne doit pas figer l'hôte.
@@ -1692,13 +1664,54 @@ if (!isset($_SESSION["start"])) {
         lobbyTimer = setInterval(lobbyPoll, 1500);
         lobbyPoll();
     }
+    var KICK_TITLE = <?php echo json_encode(t('kick_player_title')); ?>;
+    // Retire un joueur du lobby (action hôte "kick"), puis rafraîchit la liste.
+    function khKick(pid) {
+        if (!window.confirm(<?php echo json_encode(t('kick_player_confirm')); ?>)) return;
+        gameApi({ action: "kick", pin: GAME_PIN, pid: pid }).then(function () { lobbyPoll(); }).catch(function () {});
+    }
+    // Polling hôte (lobby / réponses) : partie disparue (fichier effacé : redémarrage du serveur,
+    // ménage après 6 h d'onglet oublié) => on ARRÊTE de poller ; limite de débit (429) => attente
+    // croissante 5 s -> 60 s, abandon après 5 min. Avant, l'onglet interrogeait toutes les 1,5 s
+    // un PIN inconnu et finissait par bloquer l'IP de tout l'établissement.
+    var khPollStopped = false, khRlDelay = 0, khRlUntil = 0, khRlSince = 0;
+    function khPollSkip() { return khPollStopped || Date.now() < khRlUntil; }
+    function khPollStop(text) {
+        khPollStopped = true;
+        if (lobbyTimer) { clearInterval(lobbyTimer); lobbyTimer = null; }
+        if (ansTimer) { clearInterval(ansTimer); ansTimer = null; }
+        var le = el("kh-lobby-err"); if (le) le.textContent = text;
+        khMsg(text);
+    }
+    // Renvoie true si la réponse est traitée ici (erreur : ne pas l'afficher).
+    function khPollError(res) {
+        if (res.ok) { if (khRlDelay) khMsg(""); khRlDelay = 0; return false; }
+        if (res.error === "not_found") { khPollStop(KH.gone); return true; }
+        if (res.error === "rate_limited") {
+            var now = Date.now();
+            if (!khRlDelay) khRlSince = now;
+            khRlDelay = khRlDelay ? Math.min(khRlDelay * 2, 60000) : 5000;
+            khRlUntil = now + khRlDelay;
+            if (now - khRlSince > 300000) khPollStop(KH.rateLimited); else khMsg(KH.rateLimited);
+            return true;
+        }
+        return true; // busy & co : passager, prochain tour
+    }
     function lobbyPoll() {
+        if (khPollSkip()) return;
         gameApi({ action: "state", pin: GAME_PIN, host: 1 }).then(function (res) {
-            if (!res.ok) return;
+            if (khPollError(res)) return;
             el("kh-count").textContent = res.count;
             var box = el("kh-players"); box.innerHTML = "";
             res.players.forEach(function (p) {
                 var c = document.createElement("span"); c.className = "kh-chip"; c.textContent = p.name;
+                if (p.pid) {
+                    // Bouton "x" : l'hôte retire ce joueur (pid renvoyé à l'hôte uniquement).
+                    var x = document.createElement("button"); x.type = "button"; x.className = "kh-kick";
+                    x.textContent = "×"; x.title = KICK_TITLE; x.setAttribute("aria-label", KICK_TITLE);
+                    x.addEventListener("click", function () { khKick(p.pid); });
+                    c.appendChild(x);
+                }
                 box.appendChild(c);
             });
         }).catch(function () {});
@@ -1756,8 +1769,9 @@ if (!isset($_SESSION["start"])) {
         pollAnswered();
     };
     function pollAnswered() {
+        if (khPollSkip()) return;
         gameApi({ action: "state", pin: GAME_PIN, host: 1 }).then(function (res) {
-            if (!res.ok) return;
+            if (khPollError(res)) return;
             el("kh-answered").textContent = res.answeredCount;
             el("kh-total").textContent = res.count;
             khUpdateCorrectPanel(res);
@@ -2044,26 +2058,45 @@ if (!isset($_SESSION["start"])) {
         $_SESSION["emailr"] = isset($_POST['e_mm']) ? htmlspecialchars($_POST['e_mm'], ENT_QUOTES, 'UTF-8') : '';
         }
 
-if (isset($_SESSION["id_user"]) && isset($_SESSION["genre"])) {
-    try {
-        $conn = new PDO("mysql:host=$DB_HOSTNAME;dbname=$DB_NAME;charset=utf8", $DB_USERNAME, $DB_PASSWORD);
-        $conn->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
-        i18n_boot($conn);
-    } catch (PDOException $e) {
-        error_log('[index] ' . $e->getMessage()); echo "Erreur de connexion à la base de données.";
+// RGPD (art. 9) : les reponses ne sont enregistrees dans GSDatabaseR qu'ICI, a la soumission
+// du formulaire final AVEC consentement, une seule fois par questionnaire (pending_store est pose
+// par updateQuestion2.php a la derniere reponse, jamais en Mode Jeu). Sans consentement : rien.
+// Limites anti-abus (access.php) : au-dela, ni enregistrement ni e-mail, juste un message poli.
+$store_limited = false;
+if (isset($_POST['acc']) && isset($_POST['consent_rgpd']) && !empty($_SESSION['pending_store']) && empty($_SESSION['game_mode'])) {
+    unset($_SESSION['pending_store']);
+    // Compteur de session rendu si l'IP est à sa limite (refus non compté contre cette session).
+    $store_ok = access_rate_take('store_session', session_id(), RATE_COMPLETIONS_PER_SESSION_HOUR);
+    if ($store_ok && !access_rate_take('store_ip', access_rate_ip_key(), RATE_COMPLETIONS_PER_IP_HOUR)) {
+        access_rate_refund('store_session', session_id());
+        $store_ok = false;
     }
-
-    // Minimisation RGPD : l'e-mail n'est jamais enregistré en base — l'envoi des résultats
-    // se fait depuis la session ($_SESSION["emailr"]). repmail est vidé (l'INSERT initial y met 'null').
-    $query = "UPDATE GSDatabaseR SET genre = :genre, orientation = :orientation, repmail = '', lang = :lang WHERE id = :id";
-    $stmt = $conn->prepare($query);
-    $stmt->execute([
-        'genre' => $_SESSION["genre"],
-        'orientation' => $_SESSION["orient"],
-        'lang' => $_SESSION["language"],
-        'id' => $_SESSION["id_user"]
-    ]);
-    unset($_SESSION["id_user"]);
+    if ($store_ok) {
+        // Un seul e-mail de resultats par questionnaire termine et accepte.
+        $_SESSION['mail_allowed'] = 1;
+        try {
+            $conn = new PDO("mysql:host=$DB_HOSTNAME;dbname=$DB_NAME;charset=utf8", $DB_USERNAME, $DB_PASSWORD);
+            $conn->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+            i18n_boot($conn);
+            // Minimisation RGPD : ni l'IP ni l'e-mail ne sont stockes avec les reponses (l'e-mail
+            // ne sert qu'a l'envoi depuis la session). access_key : statistiques par groupe ; si la
+            // migration de la colonne echoue, on insere quand meme, sans cette colonne.
+            $genre_db = isset($_SESSION["genre"]) ? $_SESSION["genre"] : 0;
+            $orient_db = isset($_SESSION["orient"]) ? $_SESSION["orient"] : 0;
+            $reponses_db = isset($_SESSION["reponses"]) ? $_SESSION["reponses"] : "null";
+            access_ensure_responses_key_column($conn);
+            try {
+                $conn->prepare("INSERT INTO GSDatabaseR (ip, genre, orientation, reponse, repmail, lang, access_key) VALUES (?,?,?,?,?,?,?)")->execute(['', $genre_db, $orient_db, $reponses_db, '', $_SESSION["language"], $_SESSION['access_key']]);
+            } catch (PDOException $e) {
+                error_log('[index] insert sans access_key (migration indisponible) : ' . $e->getMessage());
+                $conn->prepare("INSERT INTO GSDatabaseR (ip, genre, orientation, reponse, repmail, lang) VALUES (?,?,?,?,?,?)")->execute(['', $genre_db, $orient_db, $reponses_db, '', $_SESSION["language"]]);
+            }
+        } catch (PDOException $e) {
+            error_log('[index] ' . $e->getMessage()); echo "Erreur de connexion à la base de données.";
+        }
+    } else {
+        $store_limited = true;
+    }
 }
 $questions = explode('__', $_SESSION["QuestionToUse"]);
 $ids_in_use = explode('__', $_SESSION["IdInUse"]);
@@ -2126,6 +2159,7 @@ if(isset($_SESSION['reponses'])){
         <div class="u-container-layout u-container-layout-1">
             <div class="u-clearfix u-sheet u-sheet-1" style="text-align: center;">
                 <p class="u-text u-text-default u-text-1" style="margin: auto;"><?php echo t('thank_you'); ?></p>
+                <?php if ($store_limited) { ?><p style="margin: 1em auto; max-width: 90%;"><?php echo t('rate_limited_store'); ?></p><?php } ?>
 
                 <?php ob_start(); // on capture légende + tableau + score pour les réutiliser dans l'e-mail ?>
                 <div class="legend">
@@ -2219,7 +2253,16 @@ if(isset($_SESSION['reponses'])){
                 echo $results_capture;
 
                 // Envoi unique, seulement si une adresse valide a été saisie
-                if (empty($_SESSION["mail_sent"]) && !empty($_SESSION["emailr"]) && filter_var($_SESSION["emailr"], FILTER_VALIDATE_EMAIL)) {
+                // Un seul essai d'envoi par questionnaire termine et enregistre (mail_allowed), et au plus
+                // RATE_MAILS_PER_IP_HOUR par IP et par heure (access.php). SMTP non configure : rien.
+                $mail_wanted = empty($_SESSION["mail_sent"]) && !empty($_SESSION["mail_allowed"]) && !empty($SMTP_HOST)
+                    && !empty($_SESSION["emailr"]) && filter_var($_SESSION["emailr"], FILTER_VALIDATE_EMAIL);
+                if ($mail_wanted) { unset($_SESSION["mail_allowed"]); }
+                $mail_limited = $mail_wanted && !access_rate_take('mail_ip', access_rate_ip_key(), RATE_MAILS_PER_IP_HOUR);
+                if ($mail_limited) {
+                    error_log('[mail] Envoi refuse : limite horaire par IP atteinte');
+                    echo '<p style="margin: 1em auto; max-width: 90%;">' . t('rate_limited_mail') . '</p>';
+                } else if ($mail_wanted) {
                     $email_styles = '<style>'
                         . 'table{width:100%;border-collapse:collapse;font-family:Arial,sans-serif;font-size:14px;}'
                         . 'th,td{padding:8px 10px;border:1px solid #ddd;text-align:left;}'
@@ -2237,7 +2280,7 @@ if(isset($_SESSION['reponses'])){
                         . $greeting . $results_capture . '</body></html>';
                     $email_subject = t('email_subject');
                     require_once __DIR__ . '/mailer.php';
-                    error_log('[mail] Bloc envoi atteint pour ' . $_SESSION["emailr"]);
+                    error_log('[mail] Envoi des resultats');
                     if (send_results_email($_SESSION["emailr"], $email_subject, $email_body)) {
                         $_SESSION["mail_sent"] = 1;
                         error_log('[mail] Resultat : ENVOYE');
@@ -2246,10 +2289,13 @@ if(isset($_SESSION['reponses'])){
                     }
                 } else {
                     // Pourquoi le bloc d'envoi n'est meme pas entre
+                    // Pas d'adresse dans les logs (RGPD) : seulement la raison.
                     error_log('[mail] Bloc envoi IGNORE : '
                         . (!empty($_SESSION["mail_sent"]) ? 'deja envoye (mail_sent=1) ' : '')
+                        . (empty($_SESSION["mail_allowed"]) ? 'pas de questionnaire enregistre en attente ' : '')
+                        . (empty($SMTP_HOST) ? 'SMTP_HOST vide ' : '')
                         . (empty($_SESSION["emailr"]) ? 'emailr vide ' : '')
-                        . (!empty($_SESSION["emailr"]) && !filter_var($_SESSION["emailr"], FILTER_VALIDATE_EMAIL) ? "emailr invalide ('".$_SESSION["emailr"]."') " : ''));
+                        . (!empty($_SESSION["emailr"]) && !filter_var($_SESSION["emailr"], FILTER_VALIDATE_EMAIL) ? 'emailr invalide ' : ''));
                 }
                 ?>
 

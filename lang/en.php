@@ -83,6 +83,8 @@ return [
     'score_summary' => 'You answered {correct} out of {total} questions correctly.',
     'email_greeting' => '<p>Thank you for your participation. Here are your results:</p>',
     'email_subject' => 'Your results - La Station LGBTQIA+',
+    'rate_limited_store' => 'Too many questionnaires have been submitted from this connection in the last hour: your answers were not saved and no e-mail was sent. Your results are still shown on this page.',
+    'rate_limited_mail' => 'Too many result e-mails have been sent from this connection in the last hour: no e-mail was sent. Your results are still shown on this page.',
 
     // --- Step 2: index.php game-host ($kh) strings ---
     'game_mode_title' => 'Game mode',
@@ -100,6 +102,8 @@ return [
     'game_error' => 'Game error. Please retry.',
     'pts' => 'pts',
     'cancel_game_confirm' => 'Cancel the game? Players will be disconnected.',
+    'kick_player_confirm' => 'Remove this player from the game?',
+    'kick_player_title' => 'Remove this player',
     'no_players' => 'No players.',
 
     // --- Step 2: access.php local $texts (access_texts) ---
@@ -150,6 +154,9 @@ return [
     'play_question_word' => 'Question',
     'play_reconnecting' => 'Connection lost — reconnecting…',
     'play_net_error' => 'Cannot connect, please try again',
+    'play_name_taken' => 'Nickname already taken: pick another one, or ask the host to release your nickname',
+    'play_kicked' => 'The host removed you from the game',
+    'play_rate_limited' => 'Too many attempts from this network, try again in a few minutes',
 
     // --- Step 5: module cards / misc ---
     'module_word' => 'Module',
@@ -168,4 +175,5 @@ return [
     'game_show_list' => 'Show list',
     'game_not_host' => 'This page no longer controls the game (another tab or session). Please reload the page.',
     'game_next_failed' => 'Could not load the next question — retrying automatically…',
+    'game_gone' => 'This game has ended or can no longer be found (server restarted or game expired). Restart the module to create a new one.',
 ];

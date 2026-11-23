@@ -38,8 +38,8 @@ ini_set('log_errors', '1');
 
 // --- Démarrage de session durci (les options cookie doivent précéder session_start) ---
 if (session_status() !== PHP_SESSION_ACTIVE) {
-    $https = (!empty($_SERVER['HTTPS']) && strtolower($_SERVER['HTTPS']) !== 'off')
-        || (isset($_SERVER['HTTP_X_FORWARDED_PROTO']) && $_SERVER['HTTP_X_FORWARDED_PROTO'] === 'https');
+    // X-Forwarded-Proto n'est cru que s'il vient de notre proxy (client_ip.php).
+    $https = request_is_https();
     if (PHP_VERSION_ID >= 70300) {
         session_set_cookie_params([
             'lifetime' => 0,
@@ -56,6 +56,7 @@ if (session_status() !== PHP_SESSION_ACTIVE) {
     // (1440 s) déclenché depuis l'admin supprimait aussi les sessions publiques inactives
     // (hôte du Mode Jeu). L'expiration de l'admin est désormais explicite (ADMIN_IDLE_TIMEOUT).
     ini_set('session.gc_maxlifetime', 31536000);
+    ini_set('session.use_strict_mode', '1'); // identifiant de session inconnu refusé (anti-fixation)
     session_start();
 }
 
@@ -74,18 +75,96 @@ if (isset($_SESSION['is_logged_in']) && $_SESSION['is_logged_in'] === true) {
 //  Anti-force-brute (stockage fichier, par adresse IP)
 // ---------------------------------------------------------------------------
 
-const ADMIN_MAX_ATTEMPTS   = 5;     // tentatives échouées autorisées...
-const ADMIN_WINDOW_SECONDS = 900;   // ...dans cette fenêtre glissante (15 min)
+const ADMIN_MAX_ATTEMPTS   = 5;     // tentatives autorisées par IP...
+const ADMIN_WINDOW_SECONDS = 900;   // ...dans cette fenêtre (15 min)
 const ADMIN_LOCK_SECONDS   = 900;   // durée du blocage une fois le seuil atteint (15 min)
+// Limite GLOBALE (toutes IP confondues) : un attaquant qui change d'IP à chaque essai
+// (botnet, IPv6) est arrêté quand même. Le vrai admin peut se reconnecter à l'expiration.
+const ADMIN_GLOBAL_MAX_ATTEMPTS = 50;
+const ADMIN_GLOBAL_LOCK_SECONDS = 900;
 
 function admin_throttle_dir() {
     $dir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'lgbt_admin_throttle';
     if (!is_dir($dir)) { @mkdir($dir, 0700, true); }
+    // Ménage best-effort (1 requête sur 100) : compteurs par IP inactifs depuis deux
+    // fenêtres (plus aucun effet). global.json est conservé.
+    static $gcDone = false;
+    if (!$gcDone && mt_rand(1, 100) === 1) {
+        $gcDone = true;
+        $limit = time() - 2 * max(ADMIN_WINDOW_SECONDS, ADMIN_LOCK_SECONDS, ADMIN_GLOBAL_LOCK_SECONDS);
+        foreach ((array) glob($dir . DIRECTORY_SEPARATOR . '*.json') as $f) {
+            if (basename($f) !== 'global.json' && @filemtime($f) < $limit) { @unlink($f); }
+        }
+    }
     return $dir;
 }
 
+// ---------------------------------------------------------------------------
+//  Appareil de confiance (exception à la limite GLOBALE)
+// ---------------------------------------------------------------------------
+// Sans cela, n'importe qui pouvait bloquer le vrai admin en ratant 50 connexions en 15 min
+// (limite globale), même avec le bon mot de passe. Après une connexion réussie, le navigateur
+// reçoit un cookie « appareil de confiance » (180 jours, HttpOnly, SameSite=Strict, Secure en
+// HTTPS) = "<id aléatoire>.<HMAC-SHA256(id, secret serveur)>". Une tentative portant ce cookie
+// valide n'est PAS bloquée par la limite globale ; la limite par IP s'applique toujours.
+// Secret : variable d'environnement ADMIN_DEVICE_SECRET, sinon fichier aléatoire créé une fois
+// dans sys_get_temp_dir() (s'il disparaît au redémarrage, les anciens cookies cessent juste
+// de fonctionner : il suffit de se reconnecter une fois hors blocage).
+
+const ADMIN_DEVICE_COOKIE = 'lgbt_admin_device';
+const ADMIN_DEVICE_DAYS   = 180;
+
+/** Secret HMAC des cookies d'appareil ('' si indisponible : aucun appareil reconnu). */
+function admin_device_secret() {
+    $env = getenv('ADMIN_DEVICE_SECRET');
+    if ($env !== false && trim($env) !== '') return $env;
+    $f = admin_throttle_dir() . DIRECTORY_SEPARATOR . 'device_secret.key';
+    if (!is_file($f)) {
+        // Création exclusive ('x') : deux requêtes simultanées ne génèrent pas deux secrets.
+        $fp = @fopen($f, 'x');
+        if ($fp) {
+            fwrite($fp, bin2hex(random_bytes(32)));
+            fclose($fp);
+            @chmod($f, 0600);
+        }
+    }
+    $s = @file_get_contents($f);
+    return (is_string($s) && strlen(trim($s)) >= 32) ? trim($s) : '';
+}
+
+/** Le navigateur présente-t-il un cookie d'appareil de confiance valide ? */
+function admin_device_trusted() {
+    if (empty($_COOKIE[ADMIN_DEVICE_COOKIE]) || !is_string($_COOKIE[ADMIN_DEVICE_COOKIE])) return false;
+    if (!preg_match('/^([0-9a-f]{32})\.([0-9a-f]{64})$/', $_COOKIE[ADMIN_DEVICE_COOKIE], $m)) return false;
+    $secret = admin_device_secret();
+    if ($secret === '') return false;
+    return hash_equals(hash_hmac('sha256', $m[1], $secret), $m[2]);
+}
+
+/** Pose (ou renouvelle) le cookie d'appareil de confiance après une connexion réussie. */
+function admin_device_remember() {
+    $secret = admin_device_secret();
+    if ($secret === '' || headers_sent()) return;
+    $id = bin2hex(random_bytes(16));
+    setcookie(ADMIN_DEVICE_COOKIE, $id . '.' . hash_hmac('sha256', $id, $secret), [
+        'expires'  => time() + ADMIN_DEVICE_DAYS * 86400,
+        'path'     => '/',
+        'secure'   => request_is_https(),
+        'httponly' => true,
+        'samesite' => 'Strict',
+    ]);
+}
+
+/**
+ * IP du limiteur : client_ip() (TRUSTED_PROXIES définie : en-têtes lus seulement du proxy
+ * de confiance ; absente : comportement historique, dernière IP publique de
+ * X-Forwarded-For si REMOTE_ADDR est privée, pour que derrière le proxy Docker un
+ * visiteur ne verrouille pas tout le monde). Avec des en-têtes forgés sans TRUSTED_PROXIES,
+ * le compteur par IP est contournable : la limite GLOBALE reste le plafond.
+ * IPv6 regroupée par /64 (sinon une adresse neuve par essai dans le même /64).
+ */
 function admin_client_ip() {
-    return client_ip();
+    return client_ip_bucket(client_ip());
 }
 
 function admin_throttle_file() {
@@ -93,49 +172,123 @@ function admin_throttle_file() {
     return admin_throttle_dir() . DIRECTORY_SEPARATOR . sha1(admin_client_ip()) . '.json';
 }
 
-function admin_throttle_read() {
-    $f = admin_throttle_file();
-    if (!is_file($f)) return ['count' => 0, 'first' => 0, 'locked_until' => 0];
-    $raw = @file_get_contents($f);
+function admin_throttle_global_file() {
+    return admin_throttle_dir() . DIRECTORY_SEPARATOR . 'global.json';
+}
+
+function admin_throttle_decode($raw) {
     $d = $raw ? json_decode($raw, true) : null;
-    if (!is_array($d)) return ['count' => 0, 'first' => 0, 'locked_until' => 0];
+    if (!is_array($d)) $d = [];
     return $d + ['count' => 0, 'first' => 0, 'locked_until' => 0];
 }
 
-function admin_throttle_write($data) {
-    @file_put_contents(admin_throttle_file(), json_encode($data), LOCK_EX);
+/** Lecture simple (affichage du formulaire), sous verrou partagé. */
+function admin_throttle_read_file($f) {
+    if (!is_file($f)) return admin_throttle_decode('');
+    $fp = @fopen($f, 'r');
+    if (!$fp) return admin_throttle_decode('');
+    flock($fp, LOCK_SH);
+    $raw = stream_get_contents($fp);
+    flock($fp, LOCK_UN);
+    fclose($fp);
+    return admin_throttle_decode($raw);
 }
 
-/** Renvoie ['blocked' => bool, 'remaining' => secondes restantes de blocage]. */
+function admin_throttle_read() {
+    return admin_throttle_read_file(admin_throttle_file());
+}
+
+/**
+ * Section critique unique sur les deux compteurs (global puis IP : ordre fixe, pas
+ * d'interblocage). $cb(&$ip, &$global, $now) modifie les compteurs ; sa valeur de retour
+ * est renvoyée. Lecture-modification-écriture sous flock(LOCK_EX) : plus de course entre
+ * requêtes parallèles. Fichier inaccessible : null (l'appelant refuse par prudence).
+ */
+function admin_throttle_locked($cb) {
+    $gfp = @fopen(admin_throttle_global_file(), 'c+');
+    $ifp = @fopen(admin_throttle_file(), 'c+');
+    if (!$gfp || !$ifp) {
+        if ($gfp) fclose($gfp);
+        if ($ifp) fclose($ifp);
+        error_log('[auth] throttle: fichier de compteur inaccessible dans ' . admin_throttle_dir());
+        return null;
+    }
+    flock($gfp, LOCK_EX);
+    flock($ifp, LOCK_EX);
+    $g = admin_throttle_decode(stream_get_contents($gfp));
+    $i = admin_throttle_decode(stream_get_contents($ifp));
+    $res = $cb($i, $g, time());
+    foreach ([[$gfp, $g], [$ifp, $i]] as $pair) {
+        ftruncate($pair[0], 0);
+        rewind($pair[0]);
+        fwrite($pair[0], json_encode($pair[1]));
+        fflush($pair[0]);
+    }
+    flock($ifp, LOCK_UN); fclose($ifp);
+    flock($gfp, LOCK_UN); fclose($gfp);
+    return $res;
+}
+
+/** Renvoie ['blocked' => bool, 'remaining' => secondes restantes de blocage, 'global' => bool]. */
 function admin_login_throttled() {
-    $d = admin_throttle_read();
     $now = time();
-    if (!empty($d['locked_until']) && $d['locked_until'] > $now) {
-        return ['blocked' => true, 'remaining' => $d['locked_until'] - $now];
+    $g = admin_throttle_read_file(admin_throttle_global_file());
+    if (!empty($g['locked_until']) && $g['locked_until'] > $now && !admin_device_trusted()) {
+        return ['blocked' => true, 'remaining' => $g['locked_until'] - $now, 'global' => true];
     }
-    return ['blocked' => false, 'remaining' => 0];
+    $d = admin_throttle_read();
+    if (!empty($d['locked_until']) && $d['locked_until'] > $now) {
+        return ['blocked' => true, 'remaining' => $d['locked_until'] - $now, 'global' => false];
+    }
+    return ['blocked' => false, 'remaining' => 0, 'global' => false];
 }
 
-/** Enregistre une tentative échouée et pose un verrou si le seuil est atteint. */
+/**
+ * Compte la tentative AVANT la vérification du mot de passe (atomique) et pose les
+ * verrous dès que les seuils sont atteints. Même format que admin_login_throttled() :
+ * 'blocked' => true = ne PAS vérifier le mot de passe.
+ */
+function admin_throttle_begin_attempt() {
+    // Appareil de confiance : la limite GLOBALE ne le bloque pas (essai quand même compté).
+    $trusted = admin_device_trusted();
+    $r = admin_throttle_locked(function (&$i, &$g, $now) use ($trusted) {
+        if (!$trusted && !empty($g['locked_until']) && $g['locked_until'] > $now) {
+            return ['blocked' => true, 'remaining' => $g['locked_until'] - $now, 'global' => true];
+        }
+        if (!empty($i['locked_until']) && $i['locked_until'] > $now) {
+            return ['blocked' => true, 'remaining' => $i['locked_until'] - $now, 'global' => false];
+        }
+        // Réinitialise un compteur si sa fenêtre est expirée, puis compte l'essai.
+        if (empty($i['first']) || ($now - $i['first']) > ADMIN_WINDOW_SECONDS) { $i['first'] = $now; $i['count'] = 0; }
+        if (empty($g['first']) || ($now - $g['first']) > ADMIN_WINDOW_SECONDS) { $g['first'] = $now; $g['count'] = 0; }
+        $i['count']++;
+        $g['count']++;
+        if ($i['count'] >= ADMIN_MAX_ATTEMPTS) $i['locked_until'] = $now + ADMIN_LOCK_SECONDS;
+        if ($g['count'] >= ADMIN_GLOBAL_MAX_ATTEMPTS) $g['locked_until'] = $now + ADMIN_GLOBAL_LOCK_SECONDS;
+        return ['blocked' => false, 'remaining' => 0, 'global' => false];
+    });
+    return $r !== null ? $r : ['blocked' => true, 'remaining' => 60, 'global' => false];
+}
+
+/**
+ * Connexion réussie : efface le compteur de l'IP ; l'essai réussi n'est pas compté dans
+ * le global (et lève le verrou global s'il l'avait lui-même déclenché).
+ */
+function admin_throttle_success() {
+    admin_throttle_locked(function (&$i, &$g, $now) {
+        $i = ['count' => 0, 'first' => 0, 'locked_until' => 0];
+        if ($g['count'] > 0) $g['count']--;
+        if ($g['count'] < ADMIN_GLOBAL_MAX_ATTEMPTS) $g['locked_until'] = 0;
+    });
+}
+
+/** Conservé pour compatibilité : l'essai est déjà compté par admin_throttle_begin_attempt(). */
 function admin_throttle_register_failure() {
-    $d = admin_throttle_read();
-    $now = time();
-    // Réinitialise le compteur si la fenêtre est expirée.
-    if (empty($d['first']) || ($now - $d['first']) > ADMIN_WINDOW_SECONDS) {
-        $d['first'] = $now;
-        $d['count'] = 0;
-    }
-    $d['count']++;
-    if ($d['count'] >= ADMIN_MAX_ATTEMPTS) {
-        $d['locked_until'] = $now + ADMIN_LOCK_SECONDS;
-    }
-    admin_throttle_write($d);
 }
 
 /** Efface le compteur (connexion réussie). */
 function admin_throttle_clear() {
-    $f = admin_throttle_file();
-    if (is_file($f)) { @unlink($f); }
+    admin_throttle_success();
 }
 
 // ---------------------------------------------------------------------------
@@ -224,14 +377,19 @@ function admin_handle_auth($redirectAfterLogin = null, $redirectAfterLogout = nu
     // Connexion.
     if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['login'])) {
         admin_require_csrf();
-        $throttle = admin_login_throttled();
+        // Tentative comptée AVANT password_verify, de façon atomique (requêtes parallèles).
+        $throttle = admin_throttle_begin_attempt();
         if ($throttle['blocked']) {
-            return "Trop de tentatives. Réessayez dans environ " . ceil($throttle['remaining'] / 60) . " minute(s).";
+            return ($throttle['global']
+                ? "Trop de tentatives de connexion sur le site. Connexion bloquée pendant environ "
+                : "Trop de tentatives. Réessayez dans environ ")
+                . ceil($throttle['remaining'] / 60) . " minute(s).";
         }
         $login = isset($_POST['identifiant']) ? (string) $_POST['identifiant'] : '';
         $pass  = isset($_POST['mot_de_passe']) ? (string) $_POST['mot_de_passe'] : '';
         if (admin_check_credentials($login, $pass)) {
-            admin_throttle_clear();
+            admin_throttle_success();
+            admin_device_remember();              // appareil de confiance (exception limite globale)
             session_regenerate_id(true);          // anti-fixation de session
             $_SESSION['is_logged_in'] = true;
             if ($redirectAfterLogin !== null) {
@@ -240,7 +398,6 @@ function admin_handle_auth($redirectAfterLogin = null, $redirectAfterLogout = nu
             }
             return null;
         }
-        admin_throttle_register_failure();
         return "Identifiant ou mot de passe incorrect.";
     }
     return null;
