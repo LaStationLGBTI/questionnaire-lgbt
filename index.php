@@ -266,6 +266,7 @@ $lang = $_SESSION['language'];
     	.results-table .expliq-column {
         width: 35%;
         font-style: italic;
+        white-space: pre-line;
         color: #555;
         background-color: #fdfdfd;
     	}
@@ -274,7 +275,13 @@ $lang = $_SESSION['language'];
         }
 
         #qcm {
-            height: 100%;
+            /* height:auto (deja impose inline sur la balise <section>) : un height:100% ici
+               (desormais retire) laissait un grand bandeau vide couleur u-palette-2-light-3
+               (#fbeced, quasi blanc) sous les reponses, avant le footer. */
+            height: auto;
+            /* Le fond lavande (background.png) n'est pose que sur le div .u-container-style
+               interieur : rendre #qcm transparent evite un aplat clair residuel autour de lui. */
+            background-color: transparent;
         }
 
         button#button_choix {
@@ -1356,10 +1363,13 @@ if (!isset($_SESSION["start"])) {
                 </p>
             </b>
             <div style="flex-direction: row; display: flex; justify-content: space-between; margin-top:1em; gap: 10px; width: 80%; margin: auto;" id="quest_list"></div>
+            <!-- Image decorative : deplacee a l'interieur du conteneur a fond lavande (sinon elle
+                 retombait sur le fond uni de la section et laissait un grand bandeau clair/blanc
+                 avant le footer). width corrige de 200em (~3200px, bug d'unite) a 160px. -->
+            <div class="u-align-right u-form-group u-form-submit">
+                <img id="randomImage" src="" width="160px" alt="">
+            </div>
         </div>
-    </div>
-    <div class="u-align-right u-form-group u-form-submit">
-        <img id="randomImage" src="" width="200em" alt="">
     </div>
     <?php if (!empty($rappel_text)): ?>
     <!-- Popup "Rappel" : fenêtre flottante déplaçable (sans assombrir le fond), comme le popup de réponse -->
@@ -1438,7 +1448,10 @@ if (!isset($_SESSION["start"])) {
         padding:12px 18px; background:#2b2b3a; color:#fff; box-shadow:0 -4px 14px rgba(0,0,0,.2); }
     .kh-bar.show { display:flex; }
     .kh-bar .info { font-size:18px; font-weight:800; }
-    body.kh-playing { padding-bottom: 96px; }
+    /* La reserve d'espace pour la barre fixe se fait via #kh-bar-spacer (hauteur calculee en JS),
+       pas via un padding-bottom sur body : body a height:100% et le contenu le deborde deja,
+       donc un padding sur body ne repousse pas la fin visible de la page. */
+    #kh-bar-spacer { display:none; width:100%; }
     /* Panneau "bonnes réponses" côté hôte (visible seulement pour l'hôte). */
     #kh-correct-panel { position:fixed; left:12px; top:120px; z-index:8000; display:none;
         width:180px; max-height:60vh; overflow:auto; padding:14px 16px;
@@ -1624,10 +1637,21 @@ if (!isset($_SESSION["start"])) {
     }
 
     // --- Lobby ---
-    // La barre fixe (kh-bar) recouvre le bas de page : on reserve sa hauteur pour que le footer reste visible.
+    // La barre fixe (kh-bar) recouvre le bas de page : on reserve sa hauteur avec un spacer
+    // place juste avant </body> (donc toujours apres le footer, qu'il soit deja charge ou non).
+    // Un padding-bottom sur body ne fonctionne pas ici : body a un height:100% fixe et le
+    // contenu reel le deborde deja, donc le padding ne repousse pas la fin visible de la page.
     function khSyncBarPad() {
         var bar = el("kh-bar");
-        document.body.style.paddingBottom = (bar && bar.classList.contains("show")) ? (bar.offsetHeight + 12) + "px" : "";
+        var spacer = el("kh-bar-spacer");
+        if (!spacer) return;
+        if (bar && bar.classList.contains("show")) {
+            spacer.style.height = (bar.offsetHeight + 12) + "px";
+            spacer.style.display = "block";
+        } else {
+            spacer.style.display = "none";
+            spacer.style.height = "";
+        }
     }
     window.addEventListener("resize", khSyncBarPad);
     window.initHostGame = function () {
@@ -1879,7 +1903,7 @@ if (!isset($_SESSION["start"])) {
         khHideCorrectPanel();
         el("kh-bar").classList.remove("show");
         document.body.classList.remove("kh-playing");
-        document.body.style.paddingBottom = "";
+        khSyncBarPad();
         if (khNextTimer) { clearTimeout(khNextTimer); khNextTimer = null; }
         khMsg("");
         var showBoard = function (res) {
@@ -2313,7 +2337,7 @@ if(isset($_SESSION['reponses'])){
 			}
 			if (explanation && explanation.trim() !== '' && explanation !== 'null') {
 				const p2 = document.createElement('p');
-				p2.style.cssText = 'margin:8px 0;font-style:italic;color:#444;';
+				p2.style.cssText = 'margin:8px 0;font-style:italic;color:#444;white-space:pre-line;';
 				p2.textContent = explanation;
 				body.appendChild(p2);
 			}
@@ -2937,5 +2961,7 @@ if(isset($_SESSION['reponses'])){
 			setInterval(checkAccess, 180000); // 3 minutes
 		})();
 	</script>
+	<!-- Reserve l'espace de la barre fixe du Mode Jeu (#kh-bar) sous le footer : voir khSyncBarPad(). -->
+	<div id="kh-bar-spacer"></div>
 </body>
 </html>

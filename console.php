@@ -6,6 +6,8 @@
 require_once 'auth.php';
 require_once __DIR__ . '/i18n.php';
 require_once __DIR__ . '/access.php'; // access_format_key() / libellés des clés dans l'onglet Base de données
+define('UPDATE_TEXTS_OK', true);
+require_once __DIR__ . '/update_texts.php'; // onglet Mise à jour (JSON)
 $login_error = admin_handle_auth(basename($_SERVER['SCRIPT_NAME']), basename($_SERVER['SCRIPT_NAME']));
 
 // Fallback si l'extension mbstring est absente du conteneur (troncature UTF-8 approximative,
@@ -16,10 +18,12 @@ if (!function_exists('mb_strlen')) {
 }
 
 $page = $_GET['page'] ?? 'questions';
-if (!in_array($page, ['questions', 'levels', 'import', 'database', 'languages'], true)) { $page = 'questions'; }
+if (!in_array($page, ['questions', 'levels', 'import', 'update', 'database', 'languages'], true)) { $page = 'questions'; }
 
 $message = '';        // Messages pour les onglets Questions / Niveaux
 $import_message = ''; // Messages pour l'onglet Import
+$update_message = ''; // Messages pour l'onglet Mise à jour (JSON)
+$update_plan = null;  // Aperçu validé, en attente de confirmation
 $action = $_GET['action'] ?? 'menu';
 $id = $_REQUEST['id'] ?? null;
 $pdo = null;
@@ -120,6 +124,116 @@ if (admin_is_logged_in()) {
             die('Erreur lors de l\'export de la table.');
         }
         exit;
+    }
+
+    // ==================== ONGLET MISE À JOUR (JSON) ====================
+    // Mise à jour en place des textes (FR + traductions), par id : voir update_texts.php.
+    if ($page === 'update') {
+        ut_pending_purge();
+
+        // Sauvegarde complète au même format. Doit s'exécuter avant toute sortie HTML.
+        if ($_SERVER['REQUEST_METHOD'] === 'GET' && isset($_GET['backup'])) {
+            try {
+                $update_json = ut_export_json(ut_export_doc(ut_load_state($pdo)));
+            } catch (Throwable $e) {
+                error_log('[admin/update] ' . $e->getMessage());
+                die('Erreur lors de la création de la sauvegarde.');
+            }
+            header('Content-Type: application/json; charset=utf-8');
+            header('Content-Disposition: attachment; filename="questionnaire_sauvegarde_' . date('Y-m-d_His') . '.json"');
+            header('Pragma: no-cache');
+            header('Expires: 0');
+            echo $update_json;
+            exit;
+        }
+
+        // Résultat de la dernière mise à jour (après redirection)
+        if (isset($_SESSION['update_texts_done'])) {
+            $update_message = "<div class='message success'>Mise à jour enregistrée. Rien n'a été supprimé.</div>" . ut_counts_html($_SESSION['update_texts_done']);
+            unset($_SESSION['update_texts_done']);
+        }
+        // Les messages ci-dessous s'ajoutent (.=) à celui-ci : un double envoi, F5 ou Retour sur la
+        // page de confirmation ne doit pas faire disparaître le message de succès de la 1re requête.
+
+        // POST plus gros que post_max_size : PHP vide $_POST et $_FILES (donc aussi le jeton CSRF)
+        if ($_SERVER['REQUEST_METHOD'] === 'POST' && empty($_POST) && empty($_FILES) && (int) ($_SERVER['CONTENT_LENGTH'] ?? 0) > 0) {
+            $update_message .= "<div class='error'>L'envoi dépasse la taille autorisée par le serveur (post_max_size = " . htmlspecialchars((string) ini_get('post_max_size')) . "). Découpez le fichier, par exemple un fichier par langue.</div>";
+            // (un refus du serveur web avec l'erreur 413 se produit avant PHP et n'arrive pas jusqu'ici)
+        }
+
+        // Étape 1 : envoi du fichier, validation complète et aperçu (aucune écriture)
+        if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['update_preview'])) {
+            admin_require_csrf();
+            ut_pending_discard();
+            try {
+                $update_error = ut_upload_problem($_FILES['update_file'] ?? null);
+                if ($update_error !== null) { throw new UpdateTextsException($update_error); }
+                $update_raw = file_get_contents($_FILES['update_file']['tmp_name']);
+                if ($update_raw === false) { throw new UpdateTextsException("Lecture du fichier impossible."); }
+                list($update_doc, $update_errors) = ut_decode($update_raw);
+                if (!$update_errors) {
+                    $update_plan = ut_plan($update_doc, ut_load_state($pdo), ut_column_limits($pdo));
+                    $update_errors = $update_plan['errors'];
+                }
+                if ($update_errors) {
+                    $update_plan = null;
+                    $update_message .= ut_errors_html($update_errors, 'Fichier refusé : ' . count($update_errors) . ' erreur(s).');
+                } elseif ($update_plan['ops']) {
+                    $update_token = ut_pending_store($update_raw, ut_plan_hash($update_plan['ops']));
+                }
+            } catch (UpdateTextsException $e) {
+                $update_plan = null;
+                $update_message .= "<div class='error'>Erreur : " . htmlspecialchars($e->getMessage()) . "</div>";
+            } catch (Throwable $e) {
+                $update_plan = null;
+                error_log('[admin/update] ' . $e->getMessage());
+                $update_message .= "<div class='error'>Erreur de base de données pendant la vérification. Aucune modification n'a été enregistrée.</div>";
+            }
+        }
+
+        // Étape 2 : confirmation, nouvelle validation puis écriture en une seule transaction
+        if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['update_confirm'])) {
+            admin_require_csrf();
+            $update_engines_bad = ut_non_innodb(ut_engines($pdo));
+            $update_started = false;
+            try {
+                $update_pending = ut_pending_take(is_string($_POST['update_token'] ?? null) ? $_POST['update_token'] : '');
+                list($update_doc, $update_errors) = ut_decode($update_pending['raw']);
+                if (!$update_errors) {
+                    $update_started = true;
+                    $update_applied = ut_apply($pdo, $update_doc, $update_pending['plan']);
+                    $update_errors = $update_applied['errors'];
+                }
+                if (!$update_errors) {
+                    $_SESSION['update_texts_done'] = $update_applied['counts'];
+                    header('Location: ' . basename($_SERVER['SCRIPT_NAME']) . '?page=update');
+                    exit();
+                }
+                $update_message .= ut_errors_html($update_errors, 'Fichier refusé : ' . count($update_errors) . ' erreur(s).');
+            } catch (Throwable $e) {
+                error_log('[admin/update] ' . $e->getMessage());
+                if (!$update_started) {
+                    // Aucune mise à jour démarrée dans cette requête (aperçu absent, déjà utilisé, remplacé ou expiré :
+                    // double clic, F5, Retour...) : rien n'a été écrit ni annulé ici, message neutre.
+                    $update_message .= "<div class='message' style='text-align:left; background:#e2e3e5; border:1px solid #d6d8db; padding:1rem; border-radius:5px; margin:1rem 0;'>"
+                        . "Cette mise à jour a déjà été traitée ou a expiré. Vérifiez l'état ci-dessous ou recommencez l'envoi.</div>";
+                } else {
+                    $update_why = ($e instanceof UpdateTextsException) ? htmlspecialchars($e->getMessage()) : 'erreur de base de données';
+                    $update_state = $update_engines_bad
+                        ? "Certaines tables ne sont pas en InnoDB : une partie des modifications a pu être enregistrée, vérifiez avec un nouvel aperçu ou réimportez la sauvegarde."
+                        : "Toutes les modifications ont été annulées, rien n'a été enregistré.";
+                    $update_message .= "<div class='error'>Mise à jour non effectuée : " . $update_why . ". " . $update_state . "</div>";
+                }
+            }
+        }
+
+        // Abandon de l'aperçu
+        if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['update_cancel'])) {
+            admin_require_csrf();
+            ut_pending_discard();
+            header('Location: ' . basename($_SERVER['SCRIPT_NAME']) . '?page=update');
+            exit();
+        }
     }
 
     // ==================== ONGLET QUESTIONS (GSDatabase) ====================
@@ -674,7 +788,7 @@ if (admin_is_logged_in()) {
 
 <?php if (admin_is_logged_in()) : ?>
 
-    <div class="container<?php echo $page === 'database' ? ' container-wide' : ''; ?>">
+    <div class="container<?php echo in_array($page, ['database', 'update'], true) ? ' container-wide' : ''; ?>">
         <form action="" method="post" class="logout-form">
             <?php echo csrf_input(); ?>
             <button type="submit" name="logout">Déconnexion</button>
@@ -686,6 +800,7 @@ if (admin_is_logged_in()) {
             <a href="?page=questions" class="<?php echo $page === 'questions' ? 'active' : ''; ?>">Questions</a>
             <a href="?page=levels" class="<?php echo $page === 'levels' ? 'active' : ''; ?>">Niveaux</a>
             <a href="?page=import" class="<?php echo $page === 'import' ? 'active' : ''; ?>">Import CSV</a>
+            <a href="?page=update" class="<?php echo $page === 'update' ? 'active' : ''; ?>">Mise à jour (JSON)</a>
             <a href="?page=languages" class="<?php echo $page === 'languages' ? 'active' : ''; ?>">Langues</a>
             <a href="?page=database" class="<?php echo $page === 'database' ? 'active' : ''; ?>">Base de données</a>
         </div>
@@ -1027,6 +1142,57 @@ if (admin_is_logged_in()) {
                 </div>
                 <button type="submit" name="upload">Importer le fichier</button>
             </form>
+
+        <?php elseif ($page === 'update') : ?>
+            <h2>Mise à jour des textes (JSON)</h2>
+            <?php echo $update_message; ?>
+
+            <?php if ($update_plan !== null) : // ===== APERÇU ===== ?>
+                <h3>Aperçu : aucune modification n'est encore enregistrée</h3>
+                <?php $update_engines_bad = ut_non_innodb(ut_engines($pdo));
+                if ($update_engines_bad) :
+                    $update_engines_txt = [];
+                    foreach ($update_engines_bad as $ut_t => $ut_e) { $update_engines_txt[] = $ut_t . ' (' . $ut_e . ')'; } ?>
+                    <div class="error">Attention : table(s) non InnoDB : <?php echo htmlspecialchars(implode(', ', $update_engines_txt)); ?>. En cas d'erreur, l'annulation complète n'est pas garantie : téléchargez la sauvegarde avant de confirmer.</div>
+                <?php endif; ?>
+                <?php echo ut_preview_html($update_plan); ?>
+                <?php if ($update_plan['ops']) : ?>
+                    <p><strong>Conseil :</strong> téléchargez d'abord la sauvegarde. Réimportée plus tard, elle restaure les textes actuels des lignes existantes ; les lignes ajoutées après la sauvegarde ne sont pas supprimées.</p>
+                    <form action="?page=update" method="post">
+                        <?php echo csrf_input(); ?>
+                        <input type="hidden" name="update_token" value="<?php echo htmlspecialchars($update_token); ?>">
+                        <div class="form-actions">
+                            <a href="?page=update&backup=1" class="button-link" style="width:auto; flex-grow:1;">Télécharger une sauvegarde (JSON)</a>
+                            <button type="submit" name="update_confirm" onclick="if (!confirm('Enregistrer toutes les modifications de cet aperçu ?')) { return false; } var b = this; setTimeout(function () { b.disabled = true; b.textContent = 'Enregistrement en cours...'; }, 0); return true;">Confirmer la mise à jour</button>
+                            <button type="submit" name="update_cancel" style="background-color:#6c757d;">Annuler</button>
+                        </div>
+                    </form>
+                <?php else : ?>
+                    <div class="message success">Le contenu du fichier est identique à la base : rien à modifier.</div>
+                    <a href="?page=update" class="back-link">&larr; Retour</a>
+                <?php endif; ?>
+
+            <?php else : // ===== FORMULAIRE ===== ?>
+                <p style="font-size:0.9rem; color:#666;">
+                    Remplace les textes <strong>en place</strong>, par identifiant, en français et dans toutes les traductions.
+                    Rien n'est supprimé : les identifiants, les liaisons et les statistiques sont conservés.
+                    Le fichier est entièrement vérifié, puis un aperçu est affiché avant toute écriture.
+                </p>
+                <p><a href="?page=update&backup=1" class="button-link" style="width:auto;">Télécharger une sauvegarde (JSON)</a></p>
+                <p style="font-size:0.85rem; color:#666;">
+                    La sauvegarde contient les textes actuels. La réimporter restaure les textes des lignes existantes ;
+                    les lignes ajoutées depuis ne sont pas supprimées, et les lignes dont la question, la langue ou le module n'existent plus sont ignorées (avertissement dans l'aperçu).
+                </p>
+                <form action="?page=update" method="post" enctype="multipart/form-data" style="margin-top: 2rem;">
+                    <?php echo csrf_input(); ?>
+                    <div class="form-group">
+                        <label for="update_file">Sélectionnez un fichier de mise à jour (.json) :</label>
+                        <input type="file" id="update_file" name="update_file" accept=".json,application/json" required>
+                        <small class="hint">Taille maximale sur ce serveur : <?php echo htmlspecialchars(ini_get('upload_max_filesize') . ' par fichier, ' . ini_get('post_max_size') . ' par envoi'); ?>. Le serveur web peut en outre refuser un fichier de plus de 1 Mo avec une erreur 413 avant même que PHP le reçoive : dans ce cas, découpez le fichier (par exemple un fichier par langue).</small>
+                    </div>
+                    <button type="submit" name="update_preview">Vérifier et afficher l'aperçu</button>
+                </form>
+            <?php endif; ?>
 
         <?php elseif ($page === 'languages') : ?>
             <h2>Gestion des langues</h2>

@@ -1,1 +1,1 @@
- <?php session_start(); session_unset(); header("Location: index.php");?> c'est fait
+<?php ini_set('session.gc_maxlifetime', 31536000); session_start(); session_unset(); header("Location: index.php");?> c'est fait

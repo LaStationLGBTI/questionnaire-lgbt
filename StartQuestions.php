@@ -10,6 +10,29 @@ if (empty($_SESSION['access_key'])) {
 	echo "Erreur : accès non autorisé (clé d'accès requise).";
 	exit();
 }
+// Changement de langue juste apres une reponse (popup + Continuer a l'ecran) : index.php
+// demande « review=N » pour reafficher la question N DEJA repondue, sans rien ecrire ni
+// avancer. Format : [0..5] question/reponses, [6] N, [7] qtype, [8] id, [9] bonne reponse,
+// [10] 1 si c'etait la derniere question, [11] explication (en dernier, peut contenir des espaces).
+require_once __DIR__ . '/i18n.php';
+$sq_review = (isset($_POST['review']) && ctype_digit((string)$_POST['review'])) ? (int)$_POST['review'] : 0;
+if ($sq_review > 0 && i18n_review_ok($sq_review)) {
+	$p = explode("__",$_SESSION["QuestionToUse"])[$sq_review];
+	foreach (["Rep1","Rep2","Rep3","Rep4","Rep5"] as $rk) {
+		$rv = explode("__",$_SESSION[$rk]);
+		$p .= "__" . (isset($rv[$sq_review]) ? $rv[$sq_review] : "");
+	}
+	$sa = explode("__",$_SESSION["answer"]);
+	$se = isset($_SESSION["expliqs"]) ? explode("__",$_SESSION["expliqs"]) : array();
+	$p .= "__" . $sq_review;
+	$p .= "__" . explode("__",$_SESSION["qtype"])[$sq_review];
+	$p .= "__" . explode("__",$_SESSION["IdInUse"])[$sq_review];
+	$p .= "__" . (isset($sa[$sq_review]) ? $sa[$sq_review] : "");
+	$p .= "__" . (!empty($_SESSION["finish"]) ? "1" : "0");
+	$p .= "__" . (isset($se[$sq_review]) ? $se[$sq_review] : "");
+	echo $p;
+	exit();
+}
 if(isset($_SESSION["finish"]))
 if($_SESSION["finish"] == 1)
 {
